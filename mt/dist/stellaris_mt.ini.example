@@ -265,6 +265,9 @@ MTS_MT_LOG         = stellaris_mt.log
 # Experimental 4.6.2 scoring. Reuse compatible rows within a frozen slice and
 # parallelize indexed RNG. History and RNG logging retain ordered execution.
 # MTS_OPT_S9A_BATCH            = 0
+# EXPERIMENTAL SINGLE PLAYER ONLY. Requires MTS_OPT_S9A_BATCH=1.
+# Changes target picks. With MTS_S9_COMBAT_VERIFY=all this only previews changes.
+# MTS_S9A_SLOT_RNG             = 0
 # MTS_OPT_S9B_WEAPON_TARGET    = 1
 # MTS_OPT_S9C_SHIP_DMGMATH     = 1
 # MTS_OPT_S9D_SYS3D_RENDER     = 1

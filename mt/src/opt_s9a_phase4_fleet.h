@@ -74,6 +74,7 @@ namespace mts::s9 {
 //   MTS_OPT_S9A_TARGET_CACHE=1     (S9A1 0x00bb60b0 + S9A2 0x00bb9ab0, default 1)
 //   MTS_OPT_S9A_AVG_RANGE=1        (S9A4 0x00e9ad60, default 1)
 //   MTS_OPT_S9A_TARGET_SCORE=1     (S9A5a 0x00bb7720 + S9A5b 0x00bb7bd0, default 1)
+//   MTS_S9A_SLOT_RNG=1            (experimental single-player stream, requires BATCH, default 0)
 //   MTS_OPT_S9A_BATCH=1            (experimental score reuse and indexed RNG, default 0)
 //   MTS_S9A_PAR_MIN_TARGETS=256    (Parallel candidate threshold in 0x00bb7720)
 //   MTS_S9A_THREADS=0              (0 = auto topology + mts_cap_helper_pool_threads)
@@ -314,6 +315,10 @@ struct S9aPhase4StatsSnapshot {
     uint64_t pick_target_serial_sweeps      = 0;
     uint64_t pick_target_parallel_sweeps    = 0;
     uint64_t batch_picks                    = 0;
+    uint64_t slot_applied                   = 0;
+    uint64_t slot_previews                  = 0;
+    uint64_t slot_changed                   = 0;
+    uint64_t slot_counter_errors            = 0;
     uint64_t batch_row_hits                 = 0;
     uint64_t dense_slice_rebuilds           = 0;
     uint64_t dense_slice_reuses             = 0;

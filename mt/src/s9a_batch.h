@@ -71,6 +71,15 @@ struct S9aPick {
     bool apply_sticky;
 };
 
+enum class S9aRandomMode { Ordered, CandidateSlot };
+
+// A separate deterministic stream for one synchronous pick. The original
+// attacker's handle, never the normalized cache key, identifies the caller.
+// Slot i always uses draw i, regardless of earlier validity or worker order.
+inline uint32_t s9a_slot_key(uint32_t seed, uint32_t start, uint32_t handle) noexcept {
+    return s9a_eval_random_at(seed ^ 0x53394131u, start) ^ (handle * 0x9e3779b9u);
+}
+
 struct S9aPickResult {
     int64_t score = -s9a_rva::kFixedPointScale;
     uint32_t handle = UINT32_MAX;
@@ -112,8 +121,11 @@ public:
     // Outputs remain untouched on rejection. One owner, as for Phase-4 scratch.
     template<class Pool>
     [[nodiscard]] bool run(Pool& pool, uint32_t width, std::span<const S9aPick> picks,
-                           std::span<S9aPickResult> out, uint32_t seed, uint32_t start) noexcept {
+                           std::span<S9aPickResult> out, uint32_t seed, uint32_t start,
+                           S9aRandomMode mode = S9aRandomMode::Ordered) noexcept {
         new_rows_ = 0;
+        const bool slots = mode == S9aRandomMode::CandidateSlot;
+        if (slots && picks.size() != 1) return false;
         if (!dense_ || picks.empty() || picks.size() > max_picks || out.size() != picks.size() ||
             !width) return false;
         for (const auto& request : picks) {
@@ -149,20 +161,32 @@ public:
         first_ = old;
         jobs_ = fresh * stripes_;
         lanes_ = lanes;
-        TaskGraph graph;
-        TaskGraph::Token base = 0;
-        for (uint32_t lane = 0; lane < (std::min)(lanes, jobs_); ++lane)
-            base |= graph.add(&score, this, lane);
-        const auto prefix = graph.add(&assign_draws, this, 0, base);
-        for (uint32_t lane = 0; lane < lanes; ++lane) {
-            if (!graph.add(&finish, this, lane, prefix)) { used_ = old; return false; }
+        if (slots) {
+            // No dependencies between stripes. Finish each immediately after
+            // scoring without a prefix node or another pass over validity.
+            slot_key_ = s9a_slot_key(seed, start, picks[0].base.attacker_handle);
+            pool.run_parallel(&score_slots, this, lanes);
+        } else {
+            TaskGraph graph;
+            TaskGraph::Token base = 0;
+            for (uint32_t lane = 0; lane < (std::min)(lanes, jobs_); ++lane)
+                base |= graph.add(&score, this, lane);
+            const auto prefix = graph.add(&assign_draws, this, 0, base);
+            for (uint32_t lane = 0; lane < lanes; ++lane) {
+                if (!graph.add(&finish, this, lane, prefix)) { used_ = old; return false; }
+            }
+            if (!graph.run(pool, lanes)) { used_ = old; return false; }
         }
-        if (!graph.run(pool, lanes)) { used_ = old; return false; }
         if (size == 1) {
             S9aPickResult best;
             for (uint32_t i = 0; i < stripes_; ++i)
                 if (partial_[i].score > best.score) best = partial_[i];
-            best.next_count = partial_[stripes_ - 1].next_count;
+            if (slots) {
+                best.next_count = start;
+                for (uint32_t s = 0; s < stripes_; ++s) best.next_count += partial_[s].next_count;
+            } else {
+                best.next_count = partial_[stripes_ - 1].next_count;
+            }
             out[0] = best;
         }
         picks_ = {};
@@ -239,13 +263,28 @@ private:
         }
     }
 
+    static void score_slots(void* ctx, uint32_t lane, uint32_t workers) noexcept {
+        auto& b = *static_cast<S9aBatch*>(ctx);
+        auto& row = b.rows_[b.group_[0]];
+        for (uint32_t s = lane; s < b.stripes_; s += workers) {
+            const auto lo = b.boundary(s), hi = b.boundary(s + 1);
+            if (b.jobs_) eval_dense_candidate_range(row.job, lo, hi);
+            b.partial_[s] = b.reduce<true>(0, lo, hi, 0u);
+            // Retain the exact number of valid draws for later ordered reuse.
+            if (b.jobs_) row.draws[s] = b.partial_[s].next_count;
+        }
+    }
+
+    template<bool Slots = false>
     S9aPickResult reduce(uint32_t idx, uint32_t lo, uint32_t hi, uint32_t cursor) const noexcept {
         const auto& row = rows_[group_[idx]];
         const auto& pick = picks_[idx];
         S9aPickResult best;
         for (uint32_t i = lo; i < hi; ++i) {
             if (!row.valid[i]) continue;
-            const uint32_t rnd = s9a_eval_random_at(seed_, cursor++);
+            const uint32_t rnd = Slots ? s9a_eval_random_at(slot_key_, i)
+                                       : s9a_eval_random_at(seed_, cursor);
+            ++cursor;
             const auto jitter = s9a_fixed_mul_exact(pick.jitter, rnd % 100000u);
             const auto multiplier = static_cast<int64_t>(
                 static_cast<uint64_t>(jitter) + static_cast<uint64_t>(s9a_rva::kFixedPointScale));
@@ -279,6 +318,7 @@ private:
     std::span<const S9aPick> picks_;
     std::span<S9aPickResult> out_;
     uint32_t first_ = 0, jobs_ = 0, lanes_ = 0, seed_ = 0, start_ = 0;
+    uint32_t slot_key_ = 0;
     uint32_t group_[max_picks]{}, offset_[max_picks]{};
     S9aPickResult partial_[max_lanes];
 };

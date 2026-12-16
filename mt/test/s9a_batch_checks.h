@@ -68,7 +68,8 @@ inline void test_graph(S9aWorkerPool& pool, Check check) {
 // Baseline shares only the existing score arithmetic. It always checks self
 // with the original handle and consumes one global stream in caller order.
 inline S9aPickResult serial(S9aPick pick, uint32_t seed, uint32_t start,
-                            int64_t* scores, uint8_t* valid, S9aWorkerPool* pool = nullptr) {
+                            int64_t* scores, uint8_t* valid, S9aWorkerPool* pool = nullptr,
+                            bool slots = false) {
     auto& j = pick.base;
     j.out_scores = scores;
     j.out_valid = valid;
@@ -79,9 +80,12 @@ inline S9aPickResult serial(S9aPick pick, uint32_t seed, uint32_t start,
         eval_dense_candidate_range(j, 0, j.count);
     }
     S9aPickResult result;
+    const auto key = slots ? (s9a_eval_random_at(seed ^ 0x53394131u, start)
+                             ^ (j.attacker_handle * 0x9e3779b9u)) : 0u;
     for (size_t i = 0; i < j.count; ++i) {
         if (!valid[i]) continue;
-        const auto r = s9a_eval_random_at(seed, start++);
+        const auto r = slots ? s9a_eval_random_at(key, static_cast<uint32_t>(i)) : s9a_eval_random_at(seed, start);
+        ++start;
         const int64_t extra = s9a_fixed_mul_exact(pick.jitter, static_cast<int32_t>(r) % 100000);
         int64_t value = s9a_fixed_mul_exact(scores[i], static_cast<int64_t>(
             static_cast<uint64_t>(extra) + 100000u));
@@ -267,6 +271,125 @@ inline int benchmark(uint32_t width) {
     return 0;
 }
 
+inline void test_slots(S9aWorkerPool& pool, Check check) {
+    using Mode = S9aRandomMode;
+    uint32_t comparisons = 0, changed = 0;
+    bool good = true;
+    for (uint32_t n : {1u, 127u, 255u, 256u, 257u, 513u, 1024u, 4097u, 16384u}) {
+        Fixture f(n);
+        for (uint32_t i = 0; i < n; i += 5) f.dense[i].flags = 0;
+        f.batch.begin_slice(f.dense.data(), n);
+        for (uint32_t iter = 0; iter < 32; ++iter) {
+            auto p = f.picks[iter];
+            if (iter % 7 == 0) p.base.attacker_handle = 4;
+            p.apply_sticky = (iter & 1u) == 0;
+            p.sticky_handle = 3;
+            const uint32_t seed = 0xba573u * (iter + 1);
+            const uint32_t start = UINT32_MAX - 13u * iter;
+            const auto reference = serial(p, seed, start, f.scores.data(), f.valid.data(), nullptr, true);
+            const auto strict = serial(p, seed, start, f.scores.data(), f.valid.data());
+            good &= strict.next_count == reference.next_count;
+            if (strict.handle != reference.handle) ++changed;
+            for (uint32_t width : {1u, 2u, 4u, 8u}) {
+                S9aPickResult got;
+                good &= f.batch.run(pool, width, {&p, 1}, {&got, 1}, seed, start, Mode::CandidateSlot);
+                good &= got == reference;
+                ++comparisons;
+            }
+            S9aPickResult again;
+            good &= f.batch.run(pool, 4, {&p, 1}, {&again, 1}, seed, start) && again == strict;
+        }
+        check(!f.batch.run(pool, 4, f.picks, f.out, 1, 0, Mode::CandidateSlot),
+              "Slot RNG accepts one synchronous request at a time");
+    }
+    check(good && comparisons == 1152 && changed > 0,
+          "Slot RNG matches its scalar reference across widths, wraps, empty sets and mode switches");
+    // Equal valid scores, including a self entry. Check variation and gross
+    // imbalance without relying on real game data or statistically rare events.
+    Fixture f(16);
+    for (auto& c : f.dense) {
+        c.flags = kCandAliveActive;
+        c.pre_size_score = c.dist_factor = 100000;
+        c.target_combat_val = 0;
+    }
+    auto p = f.picks[0];
+    p.base.attacker_handle = 4;
+    f.batch.begin_slice(f.dense.data(), f.dense.size());
+    std::array<uint32_t, 17> counts{};
+    for (uint32_t i = 0; i < 15000; ++i) {
+        S9aPickResult got;
+        if (!f.batch.run(pool, 1, {&p, 1}, {&got, 1}, 7, 15u * i, Mode::CandidateSlot) ||
+            got.handle > 16 || got.next_count != (i + 1) * 15u) { good = false; break; }
+        ++counts[got.handle];
+    }
+    for (uint32_t i = 1; i <= 16; ++i)
+        good &= i == 4 ? counts[i] == 0 : counts[i] > 800 && counts[i] < 1200;
+    check(good && !counts[0], "Equal-score RNG smoke test covers all 15 eligible candidates");
+    p.jitter = 0;
+    S9aPickResult tie;
+    check(f.batch.run(pool, 4, {&p, 1}, {&tie, 1}, 42, 0, Mode::CandidateSlot) && tie.handle == 1,
+          "Zero jitter preserves first-index tie breaking");
+    std::printf("Slot checks=%u changed=%u/288 equal-score trials=15000\n", comparisons, changed);
+}
+
+inline int benchmark_slots(uint32_t width) {
+    using Clock = std::chrono::steady_clock;
+    S9aWorkerPool pool;
+    struct Stop {
+        S9aWorkerPool& owner;
+        ~Stop() { owner.shutdown(false); }
+    } stop{pool};
+    pool.configure(width, 0);
+    pool.ensure_started();
+    std::printf("candidates,ships,classes,round,ordered_us,slot_us\n");
+    for (uint32_t n : {256u, 512u, 1024u, 4096u}) {
+        for (uint32_t ships : {1u, 64u}) {
+            for (uint32_t classes : {4u, ships}) {
+                if (classes > ships) continue;
+                Fixture f(n);
+                for (uint32_t i = 0; i < ships; ++i)
+                    f.picks[i].base.attacker_val = 220000 + (i % classes) * 13007LL;
+                auto run = [&](bool slots, uint32_t seed, uint32_t* draws) {
+                    uint32_t cursor = 0xffffffe0u;
+                    f.batch.begin_slice(f.dense.data(), n);
+                    for (uint32_t i = 0; i < ships; ++i) {
+                        if (!f.batch.run(pool, width, {&f.picks[i], 1}, {&f.out[i], 1}, seed, cursor,
+                                        slots ? S9aRandomMode::CandidateSlot : S9aRandomMode::Ordered))
+                            return false;
+                        cursor = f.out[i].next_count;
+                    }
+                    *draws = cursor;
+                    return true;
+                };
+                const uint32_t reps = std::clamp(65536u / (n * ships), 3u, 64u);
+                for (uint32_t r = 0; r < 24u; ++r) {
+                    double us[2]{};
+                    uint32_t ends[2]{};
+                    for (uint32_t m = 0; m < 2; ++m) {
+                        const uint32_t mode = m ^ (r & 1u);
+                        for (uint32_t j = 0; j < 3; ++j)
+                            if (!run(mode != 0, j, &ends[mode])) return 2;
+                        const auto t0 = Clock::now();
+                        for (uint32_t j = 0; j < reps; ++j)
+                            if (!run(mode != 0, 103u * r + j, &ends[mode])) return 2;
+                        us[mode] = std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / reps;
+                        auto cursor = 0xffffffe0u;
+                        for (uint32_t i = 0; i < ships; ++i) {
+                            auto ref = serial(f.picks[i], 103u * r + reps - 1, cursor, f.scores.data(),
+                                              f.valid.data(), nullptr, mode != 0);
+                            if (ref != f.out[i]) return 3;
+                            cursor = ref.next_count;
+                        }
+                    }
+                    if (ends[0] != ends[1]) return 4;
+                    std::printf("%u,%u,%u,%u,%.4f,%.4f\n", n, ships, classes, r, us[0], us[1]);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 inline void run(Check check) {
     S9aWorkerPool pool;
     pool.configure(8, 0);
@@ -274,6 +397,7 @@ inline void run(Check check) {
     check(pool.active_threads() == 8, "Eight threads available for graph stress");
     test_graph(pool, check);
     test_batch(pool, check);
+    test_slots(pool, check);
     pool.shutdown(false);
 }
 

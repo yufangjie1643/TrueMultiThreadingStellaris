@@ -1249,8 +1249,8 @@ void write_prologue_stub(
 // [Test 3] Full Live Detour Battle Simulation + Parallel Worker + VERIFY=all
 // ============================================================================
 
-void run_test_live_detours_parallel_battle_and_verify(bool batch) {
-    std::printf("\n[Test 3] Live 6-Detour Multi-Empire Battle, Parallel Worker Sweep & VERIFY=all\n");
+void run_test_live_detours_parallel_battle_and_verify(bool batch, bool slots = false, bool verify = true) {
+    std::printf("\n[Test 3] Synthetic battle, slot RNG=%d verification=%d\n", slots, verify);
 
     init_mock_vtables();
     auto world = std::make_unique<MockCombatWorld>();
@@ -1520,11 +1520,11 @@ void run_test_live_detours_parallel_battle_and_verify(bool batch) {
     std::memcpy(world->game_state + 0xC4u, &day_counter, sizeof(uint32_t));
 
     SetEnvironmentVariableW(L"MTS_OPT_S9A_BATCH", batch ? L"1" : L"0");
-    // Install all 6 Stage 9A detours with MTS_S9_COMBAT_VERIFY=all and 4 worker threads!
+    SetEnvironmentVariableW(L"MTS_S9A_SLOT_RNG", slots ? L"1" : L"0");
     SetEnvironmentVariableW(L"MTS_OPT_S9A_PHASE4", L"1");
     SetEnvironmentVariableW(L"MTS_S9A_PAR_MIN_TARGETS", L"256");
     SetEnvironmentVariableW(L"MTS_S9A_THREADS", L"4");
-    SetEnvironmentVariableW(L"MTS_S9_COMBAT_VERIFY", L"all");
+    SetEnvironmentVariableW(L"MTS_S9_COMBAT_VERIFY", verify ? L"all" : L"0");
 
     mts::MtContext ctx{};
     ctx.exe_base             = reinterpret_cast<uintptr_t>(fake_exe);
@@ -1657,8 +1657,28 @@ void run_test_live_detours_parallel_battle_and_verify(bool batch) {
                "Opt-in scoring runs and shares base rows only when enabled");
     check_cond(world->stack_misaligned_count.load() == 0u,
                "Win64 16-byte stack alignment preserved across all 6 live detours & trampolines");
-    check_cond(st1.verify_checks > 100u && st1.verify_mismatches == 0u,
-               "0 shadow-verifier mismatches across entire 36-fleet 720-ship multi-threaded battle (VERIFY=all)");
+    check_cond((verify ? st1.verify_checks > 100u : st1.verify_checks == 0) && st1.verify_mismatches == 0u,
+               "Verification follows the requested mode across the 36-fleet test");
+    std::printf("  Slot RNG applied=%llu previewed=%llu changed=%llu counter_errors=%llu\n",
+                static_cast<unsigned long long>(st1.slot_applied),
+                static_cast<unsigned long long>(st1.slot_previews),
+                static_cast<unsigned long long>(st1.slot_changed),
+                static_cast<unsigned long long>(st1.slot_counter_errors));
+    check_cond(st1.slot_applied == (slots && !verify ? st1.batch_picks : 0) &&
+               st1.slot_previews == (slots && verify ? st1.batch_picks : 0) &&
+               (!slots || !verify || st1.slot_changed > 0) && !st1.slot_counter_errors,
+               "Preview only commits strict picks and the opt-in run applies the new sequence");
+    static std::vector<uint32_t> original;
+    static uint32_t original_rng_count = 0;
+    std::vector<uint32_t> choices;
+    for (const auto& s : ships) {
+        uint32_t handle;
+        std::memcpy(&handle, s.raw + 0xF04u, sizeof(handle));
+        choices.push_back(handle);
+    }
+    if (!batch) { original = choices; original_rng_count = world->rng_count; }
+    check_cond((choices == original) == !(slots && !verify) && original_rng_count == world->rng_count,
+               "Only active slot mode changes choices and all first passes consume the same draws");
     check_cond(st1.target_cache_proto_hits == 30u && st1.target_cache_proto_misses == 6u,
                "S9A1 BuildCombatTargetCache hit 30/36 fleets (6 empires -> 6 builds + 30 clones)");
     check_cond(st1.par_for_dummy_elided >= static_cast<uint64_t>(6 * (kNumShips - 1)),
@@ -1786,7 +1806,7 @@ void run_test_live_detours_parallel_battle_and_verify(bool batch) {
             check_cond(after.pick_target_parallel_sweeps - before.pick_target_parallel_sweeps == rounds * (per_round - 1u) &&
                        after.pick_target_serial_sweeps - before.pick_target_serial_sweeps == rounds,
                        "Alternating widths cross the serial threshold and dispatch all expected sweeps");
-            check_cond(after.verify_checks - before.verify_checks == rounds * per_round &&
+            check_cond(after.verify_checks - before.verify_checks == (verify ? rounds * per_round : 0) &&
                        after.verify_mismatches == before.verify_mismatches &&
                        world->rng_count == world->rng_count_mirror,
                        "Mixed widths preserve every target and RNG count, including after wake-up");
@@ -1877,12 +1897,17 @@ void run_test_live_detours_parallel_battle_and_verify(bool batch) {
     SetEnvironmentVariableW(L"MTS_S9A_PAR_MIN_TARGETS", nullptr);
     SetEnvironmentVariableW(L"MTS_S9A_THREADS", nullptr);
     SetEnvironmentVariableW(L"MTS_OPT_S9A_BATCH", nullptr);
+    SetEnvironmentVariableW(L"MTS_S9A_SLOT_RNG", nullptr);
     SetEnvironmentVariableW(L"MTS_S9_COMBAT_VERIFY", nullptr);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--bench-slots") == 0) {
+        const int width = std::atoi(argv[2]);
+        return width > 0 && width <= 16 ? batch_checks::benchmark_slots(static_cast<uint32_t>(width)) : 1;
+    }
     if (argc == 3 && std::strcmp(argv[1], "--bench-batch") == 0) {
         const int width = std::atoi(argv[2]);
         return width > 0 && width <= 16 ? batch_checks::benchmark(static_cast<uint32_t>(width)) : 1;
@@ -1893,6 +1918,8 @@ int main(int argc, char** argv) {
     run_test_pure_kernels_and_disabled_contract();
     run_test_live_detours_parallel_battle_and_verify(false);
     run_test_live_detours_parallel_battle_and_verify(true);
+    run_test_live_detours_parallel_battle_and_verify(true, true, true);
+    run_test_live_detours_parallel_battle_and_verify(true, true, false);
     batch_checks::run(check_cond);
 
     std::printf("\n=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);

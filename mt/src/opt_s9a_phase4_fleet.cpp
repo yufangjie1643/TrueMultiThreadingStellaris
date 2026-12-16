@@ -329,6 +329,10 @@ struct alignas(64) S9aThreadState {
     uint64_t pick_target_serial_sweeps      = 0;
     uint64_t pick_target_parallel_sweeps    = 0;
     uint64_t batch_picks                    = 0;
+    uint64_t slot_applied                   = 0;
+    uint64_t slot_previews                  = 0;
+    uint64_t slot_changed                   = 0;
+    uint64_t slot_counter_errors            = 0;
     uint64_t batch_row_hits                 = 0;
     uint64_t dense_slice_rebuilds           = 0;
     uint64_t dense_slice_reuses             = 0;
@@ -342,6 +346,7 @@ struct S9aGlobalState {
     bool                           installed                 = false;
     bool                           opt_target_cache          = false;
     bool                           opt_avg_range             = false;
+    bool                           slot_rng                 = false;
     bool                           opt_batch                = false;
     bool                           opt_target_score          = false;
     uint32_t                       hooks_ok                  = 0;
@@ -1207,13 +1212,29 @@ S9aCombatTargetRef* eval_pick_ship_primary_target_fast(
         const S9aPick request{job, *g_s9a.p_def_rng_jitter_weight,
                               *g_s9a.p_def_sticky_target_mult, handle, sticky};
         const uint32_t initial = *g_s9a.p_rng_count;
+        // Any configured verification budget keeps this entire session in
+        // preview, including calls after a finite budget has been exhausted.
+        const bool preview = g_s9a.slot_rng && g_s9a.verify_limit != 0;
+        const bool apply_slots = g_s9a.slot_rng && !preview;
         S9aPickResult result;
         if (sc->batch->run(g_s9a.pool, g_s9a.pool.total_threads(), {&request, 1}, {&result, 1},
-                           *g_s9a.p_rng_seed, initial)) {
+                           *g_s9a.p_rng_seed, initial, apply_slots ? S9aRandomMode::CandidateSlot
+                                                                  : S9aRandomMode::Ordered)) {
             if (tls) {
                 ++tls->batch_picks;
                 if (!sc->batch->new_rows()) ++tls->batch_row_hits;
                 else tls->candidates_evaluated += count;
+            }
+            if (apply_slots && tls) ++tls->slot_applied;
+            if (preview && tls) {
+                S9aPickResult alternative;
+                if (sc->batch->run(g_s9a.pool, g_s9a.pool.total_threads(), {&request, 1},
+                                   {&alternative, 1}, *g_s9a.p_rng_seed, initial,
+                                   S9aRandomMode::CandidateSlot)) {
+                    ++tls->slot_previews;
+                    if (alternative.handle != result.handle) ++tls->slot_changed;
+                    if (alternative.next_count != result.next_count) ++tls->slot_counter_errors;
+                }
             }
             if (result.next_count != initial) {
                 *g_s9a.p_rng_count = result.next_count;
@@ -2519,6 +2540,10 @@ S9aPhase4StatsSnapshot get_s9a_phase4_fleet_stats() noexcept {
         snap.pick_target_serial_sweeps   += t.pick_target_serial_sweeps;
         snap.pick_target_parallel_sweeps += t.pick_target_parallel_sweeps;
         snap.batch_picks                 += t.batch_picks;
+        snap.slot_applied               += t.slot_applied;
+        snap.slot_previews              += t.slot_previews;
+        snap.slot_changed               += t.slot_changed;
+        snap.slot_counter_errors        += t.slot_counter_errors;
         snap.batch_row_hits              += t.batch_row_hits;
         snap.dense_slice_rebuilds        += t.dense_slice_rebuilds;
         snap.dense_slice_reuses          += t.dense_slice_reuses;
@@ -2592,12 +2617,16 @@ OptModuleResult init_s9a_phase4_fleet(const MtContext& ctx) {
     g_s9a.opt_target_score = mts_env_bool(L"MTS_OPT_S9A_TARGET_SCORE", true);
 
     g_s9a.opt_batch = mts_env_bool(L"MTS_OPT_S9A_BATCH", false);
+    g_s9a.slot_rng = g_s9a.opt_batch && mts_env_bool(L"MTS_S9A_SLOT_RNG", false);
     const int par_min = mts_env_int(L"MTS_S9A_PAR_MIN_TARGETS", 256);
     g_s9a.par_min_targets = static_cast<uint32_t>(std::clamp(par_min, 32, 65536));
 
     wchar_t verify_buf[64]{};
     const DWORD vlen = GetEnvironmentVariableW(L"MTS_S9_COMBAT_VERIFY", verify_buf, 64);
     g_s9a.verify_limit = (vlen > 0 && vlen < 64) ? parse_s9a_verify_limit(verify_buf) : 0u;
+    if (g_s9a.slot_rng)
+        s9a_logf("S9A experimental candidate-slot RNG: %s", g_s9a.verify_limit
+            ? "preview only, original sequence committed" : "ACTIVE, changes simulation outcomes, single-player only");
     g_s9a.verify_checks.store(0u, std::memory_order_relaxed);
     g_s9a.verify_mismatches.store(0u, std::memory_order_relaxed);
     g_s9a.verify_logs_emitted.store(0u, std::memory_order_relaxed);
@@ -2822,6 +2851,10 @@ void append_s9a_phase4_fleet_json(char* buf, size_t buf_cap, size_t* pos) {
         "\"pick_target_serial_sweeps\": %llu, "
         "\"pick_target_parallel_sweeps\": %llu, "
         "\"batch_picks\": %llu, "
+        "\"slot_applied\": %llu, "
+        "\"slot_previews\": %llu, "
+        "\"slot_changed\": %llu, "
+        "\"slot_counter_errors\": %llu, "
         "\"batch_row_hits\": %llu, "
         "\"dense_slice_rebuilds\": %llu, "
         "\"dense_slice_reuses\": %llu, "
@@ -2856,6 +2889,10 @@ void append_s9a_phase4_fleet_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(s.pick_target_serial_sweeps),
         static_cast<unsigned long long>(s.pick_target_parallel_sweeps),
         static_cast<unsigned long long>(s.batch_picks),
+        static_cast<unsigned long long>(s.slot_applied),
+        static_cast<unsigned long long>(s.slot_previews),
+        static_cast<unsigned long long>(s.slot_changed),
+        static_cast<unsigned long long>(s.slot_counter_errors),
         static_cast<unsigned long long>(s.batch_row_hits),
         static_cast<unsigned long long>(s.dense_slice_rebuilds),
         static_cast<unsigned long long>(s.dense_slice_reuses),

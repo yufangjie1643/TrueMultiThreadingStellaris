@@ -15,6 +15,15 @@ engine API and the existing path available until live verification is complete.
 - [ ] 7. Verify live parity, request sequences and actual game days per second
   on representative saves before enabling optimizations by default.
 
+## Independent experiments pending live tests
+
+- [x] Stage 4 prototype on [codex/s5-data-layout](https://github.com/yufangjie1643/TrueMultiThreadingStellaris/blob/codex/s5-data-layout/DAILY_LAYOUT.md).
+  The S5 Pass 4 scan and index have offline timings. Live profiling remains open.
+- [x] Optional [candidate-slot RNG](SLOT_RNG.md) for synchronous S9A picks.
+  This changes simulation results. Use preview before any single-player trial.
+- [ ] Measure both against their own controls. Keep changed-RNG results out of
+  strict parity claims and review each experiment separately before merging.
+
 ## Offline implementation
 
 [TaskGraph](mt/src/task_graph.h) accepts up to 64 nodes in dependency order.
