@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 
+#include "s9a_batch_checks.h"
 #include "../src/config.h"
 #include "../src/hook.h"
 #include "../src/opt_s9a_phase4_fleet.h"
@@ -1248,7 +1249,7 @@ void write_prologue_stub(
 // [Test 3] Full Live Detour Battle Simulation + Parallel Worker + VERIFY=all
 // ============================================================================
 
-void run_test_live_detours_parallel_battle_and_verify() {
+void run_test_live_detours_parallel_battle_and_verify(bool batch) {
     std::printf("\n[Test 3] Live 6-Detour Multi-Empire Battle, Parallel Worker Sweep & VERIFY=all\n");
 
     init_mock_vtables();
@@ -1518,6 +1519,7 @@ void run_test_live_detours_parallel_battle_and_verify() {
     std::memcpy(world->game_state + 0xC0u, &date_ticks, sizeof(int32_t));
     std::memcpy(world->game_state + 0xC4u, &day_counter, sizeof(uint32_t));
 
+    SetEnvironmentVariableW(L"MTS_OPT_S9A_BATCH", batch ? L"1" : L"0");
     // Install all 6 Stage 9A detours with MTS_S9_COMBAT_VERIFY=all and 4 worker threads!
     SetEnvironmentVariableW(L"MTS_OPT_S9A_PHASE4", L"1");
     SetEnvironmentVariableW(L"MTS_S9A_PAR_MIN_TARGETS", L"256");
@@ -1647,6 +1649,12 @@ void run_test_live_detours_parallel_battle_and_verify() {
         static_cast<unsigned long long>(st1.verify_checks),
         static_cast<unsigned long long>(st1.verify_mismatches));
 
+    std::printf("  Batch enabled=%d picks=%llu reused=%llu\n", batch ? 1 : 0,
+                static_cast<unsigned long long>(st1.batch_picks),
+                static_cast<unsigned long long>(st1.batch_row_hits));
+    check_cond(batch ? st1.batch_picks > 0 && st1.batch_row_hits > 0 :
+                       st1.batch_picks == 0 && st1.batch_row_hits == 0,
+               "Opt-in scoring runs and shares base rows only when enabled");
     check_cond(world->stack_misaligned_count.load() == 0u,
                "Win64 16-byte stack alignment preserved across all 6 live detours & trampolines");
     check_cond(st1.verify_checks > 100u && st1.verify_mismatches == 0u,
@@ -1704,6 +1712,21 @@ void run_test_live_detours_parallel_battle_and_verify() {
 
     world->fn_build_cache(&c_enemy, fleets[kFleetsPerEmpire].raw);
     world->fn_fleet_micro(fleets[kFleetsPerEmpire].raw + 0x798u, &c_enemy);
+
+    if (batch) {
+        const auto before = mts::s9::get_s9a_phase4_fleet_stats();
+        world->rng_file_log = 1u;
+        for (auto handle : fleets[1].ship_handles) {
+            const int32_t none = 3;
+            std::memcpy(mock_lookup_ship(handle)->raw + 0xF00u, &none, sizeof(none));
+        }
+        world->fn_fleet_micro(fleets[1].raw + 0x798u, &c_f1);
+        world->rng_file_log = 0u;
+        const auto after = mts::s9::get_s9a_phase4_fleet_stats();
+        check_cond(after.pick_target_parallel_sweeps > before.pick_target_parallel_sweeps &&
+                   after.batch_picks == before.batch_picks && after.verify_mismatches == 0,
+                   "In-phase RNG logging uses the ordered path with zero mismatches");
+    }
 
     // Now simulate post-Phase-7 combat damage on the SAME subtick (outside 0x00e95320!),
     // killing half of Empire 1's targets and stripping shields on the rest, then calling
@@ -1853,17 +1876,24 @@ void run_test_live_detours_parallel_battle_and_verify() {
     SetEnvironmentVariableW(L"MTS_OPT_S9A_PHASE4", nullptr);
     SetEnvironmentVariableW(L"MTS_S9A_PAR_MIN_TARGETS", nullptr);
     SetEnvironmentVariableW(L"MTS_S9A_THREADS", nullptr);
+    SetEnvironmentVariableW(L"MTS_OPT_S9A_BATCH", nullptr);
     SetEnvironmentVariableW(L"MTS_S9_COMBAT_VERIFY", nullptr);
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--bench-batch") == 0) {
+        const int width = std::atoi(argv[2]);
+        return width > 0 && width <= 16 ? batch_checks::benchmark(static_cast<uint32_t>(width)) : 1;
+    }
     std::printf("=== Stage 9A (opt_s9a_phase4_fleet) Unit & Parity Test Suite ===\n");
 
     run_test_pe64_signatures_and_pic_parity();
     run_test_pure_kernels_and_disabled_contract();
-    run_test_live_detours_parallel_battle_and_verify();
+    run_test_live_detours_parallel_battle_and_verify(false);
+    run_test_live_detours_parallel_battle_and_verify(true);
+    batch_checks::run(check_cond);
 
     std::printf("\n=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
