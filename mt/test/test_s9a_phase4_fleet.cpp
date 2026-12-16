@@ -1735,6 +1735,41 @@ void run_test_live_detours_parallel_battle_and_verify() {
     mts::s9::S9aCombatTargetRef out_post{};
     world->fn_pick_target(probe_atk->raw + 0xEF0u, &out_post, probe_atk->raw, &post_slice);
 
+    // Exercise serial and partial/full four-thread sweeps on the same pool.
+    // Reorder candidates between sweeps so stale output cannot pass by reuse.
+    {
+        const auto before = mts::s9::get_s9a_phase4_fleet_stats();
+        constexpr uint32_t counts[] = { 512, 256, 257, 255, 384, 511, 383, 513 };
+        constexpr uint32_t rounds = 32;
+        constexpr uint32_t per_round = sizeof(counts) / sizeof(counts[0]);
+        check_cond(post_slice.idx_begin != post_slice.idx_end, "Mock battle has hostile targets");
+        if (post_slice.idx_begin != post_slice.idx_end) {
+            // Repeat valid indices to cover the 512 boundary even with cloaked or destroyed ships.
+            std::vector<uint32_t> indices;
+            while (indices.size() < 513u) {
+                indices.insert(indices.end(), post_slice.idx_begin, post_slice.idx_end);
+            }
+            auto varying = post_slice;
+            varying.idx_begin = indices.data();
+            for (uint32_t r = 0; r < rounds; ++r) {
+                if ((r % 8u) == 0u) Sleep(2); // Let helpers park before the next full-width job.
+                for (uint32_t count : counts) {
+                    std::rotate(indices.begin(), indices.begin() + 1, indices.end());
+                    varying.idx_end = varying.idx_begin + count;
+                    world->fn_pick_target(probe_atk->raw + 0xEF0u, &out_post, probe_atk->raw, &varying);
+                }
+            }
+            const auto after = mts::s9::get_s9a_phase4_fleet_stats();
+            check_cond(after.pick_target_parallel_sweeps - before.pick_target_parallel_sweeps == rounds * (per_round - 1u) &&
+                       after.pick_target_serial_sweeps - before.pick_target_serial_sweeps == rounds,
+                       "Alternating widths cross the serial threshold and dispatch all expected sweeps");
+            check_cond(after.verify_checks - before.verify_checks == rounds * per_round &&
+                       after.verify_mismatches == before.verify_mismatches &&
+                       world->rng_count == world->rng_count_mirror,
+                       "Mixed widths preserve every target and RNG count, including after wake-up");
+        }
+    }
+
     // Direct ScorePrimaryTarget (0x00bb7bd0) call with both use_random_jitter=0 and use_random_jitter=1
     if (post_slice.idx_begin != post_slice.idx_end) {
         for (int k = 0; k < 10 && (post_slice.idx_begin + k) < post_slice.idx_end; ++k) {

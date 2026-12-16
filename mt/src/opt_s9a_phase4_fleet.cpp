@@ -134,7 +134,7 @@ public:
     using TaskFn = void (*)(void* ctx, uint32_t worker_idx, uint32_t num_workers) noexcept;
 
     void configure(uint32_t total_threads, uint64_t affinity_mask) noexcept {
-        total_threads_ = (total_threads < 1u) ? 1u : (total_threads > 16u ? 16u : total_threads);
+        total_threads_ = std::clamp(total_threads, 1u, kMaxThreads);
         affinity_mask_ = affinity_mask;
     }
 
@@ -181,54 +181,67 @@ public:
             return;
         }
 
-        const uint32_t bg = active_total_ - 1u;
-        job_fn_          = fn;
-        job_ctx_         = ctx;
-        job_num_workers_ = n;
-        remaining_.store(bg, std::memory_order_release);
+        // The scratch lock serializes submitters. Publish width and generation as
+        // one ticket. An excluded helper can skip any number of jobs without
+        // reading their stack contexts or acknowledging a later job by mistake.
+        job_fn_  = fn;
+        job_ctx_ = ctx;
+        const uint64_t next = (ticket_.load(std::memory_order_relaxed) & ~kWidthMask) + kStep;
 
-        {
-            AcquireSRWLockExclusive(&lock_);
-            gen_.fetch_add(1u, std::memory_order_release);
-            if (sleeping_count_.load(std::memory_order_acquire) > 0u) {
-                WakeAllConditionVariable(&cv_);
+        const uint64_t ticket = next | n;
+        AcquireSRWLockExclusive(&lock_);
+        ticket_.store(ticket, std::memory_order_release);
+        // The lock pairs this publication with the final check before sleeping.
+        if (sleeping_mask_ != 0u) {
+            for (uint32_t i = 1u; i < n; ++i) {
+                if (sleeping_mask_ & (1u << i)) WakeConditionVariable(&wake_[i - 1u]);
             }
-            ReleaseSRWLockExclusive(&lock_);
         }
+        ReleaseSRWLockExclusive(&lock_);
 
         // Main thread runs slice 0 concurrently with background workers 1..n-1
         fn(ctx, 0u, n);
 
         uint32_t spin = 0u;
-        while (remaining_.load(std::memory_order_acquire) != 0u) {
-            if (spin < 512u) {
-                _mm_pause();
-                ++spin;
-            } else {
-                SwitchToThread();
+        for (uint32_t i = 1u; i < n; ++i) {
+            while (done_[i - 1u].value.load(std::memory_order_acquire) != ticket) {
+                if (spin < 512u) {
+                    _mm_pause();
+                    ++spin;
+                } else {
+                    SwitchToThread();
+                }
             }
         }
     }
 
     void shutdown(bool process_terminating) noexcept {
-        if (process_terminating) return;
-        stopping_.store(true, std::memory_order_release);
-        if (!started_.load(std::memory_order_acquire)) return;
+        if (process_terminating || !started_.load(std::memory_order_acquire)) return;
         AcquireSRWLockExclusive(&lock_);
-        gen_.fetch_add(1u, std::memory_order_release);
-        WakeAllConditionVariable(&cv_);
+        stopping_.store(true, std::memory_order_release);
+        for (uint32_t i = 1u; i < active_total_; ++i) {
+            WakeConditionVariable(&wake_[i - 1u]);
+        }
         ReleaseSRWLockExclusive(&lock_);
         for (HANDLE h : workers_) {
             WaitForSingleObject(h, 2000u);
             CloseHandle(h);
         }
         workers_.clear();
+        ticket_.store(0u, std::memory_order_relaxed);
+        for (auto& slot : done_) slot.value.store(0u, std::memory_order_relaxed);
         started_.store(false, std::memory_order_release);
         stopping_.store(false, std::memory_order_release);
         active_total_ = 1u;
     }
 
 private:
+    static constexpr uint32_t kMaxThreads = 16u;
+    static constexpr uint64_t kStep = 32u; // Low five bits hold the total width (1..16).
+    static constexpr uint64_t kWidthMask = kStep - 1u;
+
+    static_assert(kMaxThreads <= kWidthMask && kMaxThreads <= 32u);
+
     struct WorkerArg {
         S9aWorkerPool* self;
         uint32_t       idx;
@@ -240,59 +253,56 @@ private:
         const uint32_t my_idx = arg->idx;
         delete arg;
 
-        uint64_t seen_gen = 0u;
+        uint64_t seen = 0u;
+        const auto has_work = [my_idx, &seen](uint64_t ticket) {
+            return ticket != seen && my_idx < (ticket & kWidthMask);
+        };
         for (;;) {
-            uint64_t cur_gen = self->gen_.load(std::memory_order_acquire);
-            if (cur_gen == seen_gen) {
-                // Keep workers hot in user-space spin across back-to-back Phase-4 ships (~15-20 us),
-                // then park cleanly at 0% CPU on CONDITION_VARIABLE between combat sub-ticks.
-                bool woke = false;
-                for (uint32_t s = 0u; s < 1024u; ++s) {
-                    _mm_pause();
-                    cur_gen = self->gen_.load(std::memory_order_acquire);
-                    if (cur_gen != seen_gen || self->stopping_.load(std::memory_order_acquire)) {
-                        woke = true;
-                        break;
-                    }
+            uint64_t ticket = self->ticket_.load(std::memory_order_acquire);
+            // Spinning through a run of narrower jobs must still lead to parking.
+            for (uint32_t s = 0u; !has_work(ticket) && s < 1024u; ++s) {
+                _mm_pause();
+                ticket = self->ticket_.load(std::memory_order_acquire);
+            }
+            if (!has_work(ticket)) {
+                AcquireSRWLockExclusive(&self->lock_);
+                self->sleeping_mask_ |= 1u << my_idx;
+                ticket = self->ticket_.load(std::memory_order_acquire);
+                while (!has_work(ticket) && !self->stopping_.load(std::memory_order_acquire)) {
+                    SleepConditionVariableSRW(&self->wake_[my_idx - 1u], &self->lock_, INFINITE, 0);
+                    ticket = self->ticket_.load(std::memory_order_acquire);
                 }
-                if (!woke) {
-                    AcquireSRWLockExclusive(&self->lock_);
-                    self->sleeping_count_.fetch_add(1u, std::memory_order_acq_rel);
-                    while (self->gen_.load(std::memory_order_acquire) == seen_gen &&
-                           !self->stopping_.load(std::memory_order_acquire)) {
-                        SleepConditionVariableSRW(&self->cv_, &self->lock_, INFINITE, 0);
-                    }
-                    self->sleeping_count_.fetch_sub(1u, std::memory_order_acq_rel);
-                    cur_gen = self->gen_.load(std::memory_order_acquire);
-                    ReleaseSRWLockExclusive(&self->lock_);
-                }
+                self->sleeping_mask_ &= ~(1u << my_idx);
+                ReleaseSRWLockExclusive(&self->lock_);
             }
-            if (self->stopping_.load(std::memory_order_acquire)) {
-                break;
-            }
-            seen_gen = cur_gen;
-            if (my_idx < self->job_num_workers_ && self->job_fn_) {
-                self->job_fn_(self->job_ctx_, my_idx, self->job_num_workers_);
-            }
-            self->remaining_.fetch_sub(1u, std::memory_order_release);
+            if (self->stopping_.load(std::memory_order_acquire)) break;
+            seen = ticket;
+            self->job_fn_(self->job_ctx_, my_idx, static_cast<uint32_t>(ticket & kWidthMask));
+            self->done_[my_idx - 1u].value.store(ticket, std::memory_order_release);
         }
         return 0;
     }
 
-    SRWLOCK               lock_            = SRWLOCK_INIT;
-    CONDITION_VARIABLE    cv_              = CONDITION_VARIABLE_INIT;
-    std::vector<HANDLE>   workers_;
+    std::atomic<uint64_t> ticket_{ 0u };
+    TaskFn                job_fn_          = nullptr;
+    void*                 job_ctx_         = nullptr;
+    std::atomic<bool>     stopping_{ false };
+    std::atomic<bool>     started_{ false };
     uint32_t              total_threads_   = 4u;
     uint32_t              active_total_    = 1u;
     uint64_t              affinity_mask_   = 0u;
-    std::atomic<bool>     started_{ false };
-    std::atomic<bool>     stopping_{ false };
-    std::atomic<uint64_t> gen_{ 0u };
-    std::atomic<uint32_t> remaining_{ 0u };
-    std::atomic<uint32_t> sleeping_count_{ 0u };
-    TaskFn                job_fn_          = nullptr;
-    void*                 job_ctx_         = nullptr;
-    uint32_t              job_num_workers_ = 1u;
+    std::vector<HANDLE>   workers_;
+    SRWLOCK               lock_            = SRWLOCK_INIT;
+    uint32_t              sleeping_mask_   = 0u; // protected by lock_
+    CONDITION_VARIABLE    wake_[kMaxThreads - 1u]{};
+
+    // Each helper writes its own completion stamp. Keep independent writers on
+    // separate cache lines so the last helper never queues on an atomic decrement.
+    struct Completion {
+        std::atomic<uint64_t> value{ 0u };
+        uint8_t padding[64 - sizeof(value)]{};
+    };
+    Completion done_[kMaxThreads - 1u];
 };
 
 // ============================================================================
