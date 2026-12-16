@@ -329,6 +329,7 @@ struct alignas(64) S9aThreadState {
     uint64_t pick_target_serial_sweeps      = 0;
     uint64_t pick_target_parallel_sweeps    = 0;
     uint64_t batch_picks                    = 0;
+    uint64_t simd_reduce_tiles              = 0;
     uint64_t batch_row_hits                 = 0;
     uint64_t dense_slice_rebuilds           = 0;
     uint64_t dense_slice_reuses             = 0;
@@ -343,6 +344,7 @@ struct S9aGlobalState {
     bool                           opt_target_cache          = false;
     bool                           opt_avg_range             = false;
     bool                           opt_batch                = false;
+    bool                           opt_simd_reduce          = false;
     bool                           opt_target_score          = false;
     uint32_t                       hooks_ok                  = 0;
     uint32_t                       hooks_failed              = 0;
@@ -973,7 +975,7 @@ void prepare_dense_slice(
     if (g_s9a.opt_batch) {
         if (!sc->batch && count >= g_s9a.par_min_targets)
             sc->batch.reset(new (std::nothrow) S9aBatch);
-        if (sc->batch) sc->batch->begin_slice(dst, count);
+        if (sc->batch) sc->batch->begin_slice(dst, count, g_s9a.opt_simd_reduce);
     }
     sc->dense_epoch_gen   = sc->epoch_gen;
     sc->dense_micro_seq   = sc->fleet_micro_seq;
@@ -1212,6 +1214,7 @@ S9aCombatTargetRef* eval_pick_ship_primary_target_fast(
                            *g_s9a.p_rng_seed, initial)) {
             if (tls) {
                 ++tls->batch_picks;
+                tls->simd_reduce_tiles += sc->batch->vector_tiles();
                 if (!sc->batch->new_rows()) ++tls->batch_row_hits;
                 else tls->candidates_evaluated += count;
             }
@@ -2519,6 +2522,7 @@ S9aPhase4StatsSnapshot get_s9a_phase4_fleet_stats() noexcept {
         snap.pick_target_serial_sweeps   += t.pick_target_serial_sweeps;
         snap.pick_target_parallel_sweeps += t.pick_target_parallel_sweeps;
         snap.batch_picks                 += t.batch_picks;
+        snap.simd_reduce_tiles        += t.simd_reduce_tiles;
         snap.batch_row_hits              += t.batch_row_hits;
         snap.dense_slice_rebuilds        += t.dense_slice_rebuilds;
         snap.dense_slice_reuses          += t.dense_slice_reuses;
@@ -2592,6 +2596,8 @@ OptModuleResult init_s9a_phase4_fleet(const MtContext& ctx) {
     g_s9a.opt_target_score = mts_env_bool(L"MTS_OPT_S9A_TARGET_SCORE", true);
 
     g_s9a.opt_batch = mts_env_bool(L"MTS_OPT_S9A_BATCH", false);
+    g_s9a.opt_simd_reduce = g_s9a.opt_batch &&
+        mts_env_bool(L"MTS_OPT_S9A_SIMD_REDUCE", false) && s9a_avx2_supported();
     const int par_min = mts_env_int(L"MTS_S9A_PAR_MIN_TARGETS", 256);
     g_s9a.par_min_targets = static_cast<uint32_t>(std::clamp(par_min, 32, 65536));
 
@@ -2822,6 +2828,7 @@ void append_s9a_phase4_fleet_json(char* buf, size_t buf_cap, size_t* pos) {
         "\"pick_target_serial_sweeps\": %llu, "
         "\"pick_target_parallel_sweeps\": %llu, "
         "\"batch_picks\": %llu, "
+        "\"simd_reduce_tiles\": %llu, "
         "\"batch_row_hits\": %llu, "
         "\"dense_slice_rebuilds\": %llu, "
         "\"dense_slice_reuses\": %llu, "
@@ -2856,6 +2863,7 @@ void append_s9a_phase4_fleet_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(s.pick_target_serial_sweeps),
         static_cast<unsigned long long>(s.pick_target_parallel_sweeps),
         static_cast<unsigned long long>(s.batch_picks),
+        static_cast<unsigned long long>(s.simd_reduce_tiles),
         static_cast<unsigned long long>(s.batch_row_hits),
         static_cast<unsigned long long>(s.dense_slice_rebuilds),
         static_cast<unsigned long long>(s.dense_slice_reuses),

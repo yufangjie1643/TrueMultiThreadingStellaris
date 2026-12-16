@@ -314,6 +314,7 @@ struct S9aPhase4StatsSnapshot {
     uint64_t pick_target_serial_sweeps      = 0;
     uint64_t pick_target_parallel_sweeps    = 0;
     uint64_t batch_picks                    = 0;
+    uint64_t simd_reduce_tiles              = 0;
     uint64_t batch_row_hits                 = 0;
     uint64_t dense_slice_rebuilds           = 0;
     uint64_t dense_slice_reuses             = 0;

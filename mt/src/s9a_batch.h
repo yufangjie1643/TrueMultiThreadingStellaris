@@ -2,6 +2,7 @@
 
 #include "opt_s9a_phase4_fleet.h"
 #include "task_graph.h"
+#include "s9a_simd_reduce.h"
 
 #include <algorithm>
 #include <bitset>
@@ -37,6 +38,10 @@ struct alignas(64) S9aDenseCandidate {
 #pragma warning(pop)
 static_assert(sizeof(S9aDenseCandidate) == 64, "S9aDenseCandidate must be 64 bytes");
 
+inline void s9a_pack_handles(std::span<const S9aDenseCandidate> src, uint32_t* dst) noexcept {
+    for (size_t i = 0; i < src.size(); ++i) dst[i] = src[i].ship_handle;
+}
+
 struct S9aParallelScoreJob {
     const S9aDenseCandidate* dense              = nullptr;
     int64_t*                 out_scores         = nullptr;
@@ -71,13 +76,6 @@ struct S9aPick {
     bool apply_sticky;
 };
 
-struct S9aPickResult {
-    int64_t score = -s9a_rva::kFixedPointScale;
-    uint32_t handle = UINT32_MAX;
-    uint32_t next_count = 0;
-    bool operator==(const S9aPickResult&) const = default;
-};
-
 // An immutable slice can serve a contiguous batch, or a sequence of synchronous
 // engine requests. No reads from live objects, callbacks or RNG writes on workers.
 class S9aBatch {
@@ -88,9 +86,12 @@ public:
 
     // Only begin_slice may change the frozen data. Reset even if a rebuild
     // reuses its address. An invalid slice disables the whole fast path.
-    void begin_slice(const S9aDenseCandidate* data, size_t n) noexcept {
+    void begin_slice(const S9aDenseCandidate* data, size_t n, bool use_avx2 = false) noexcept {
         used_ = 0;
         dense_ = nullptr;
+        compact_active_ = false;
+        try_compact_ = use_avx2 && n >= 256;
+        picked_from_slice_ = false;
         if (!data || n == 0 || n > max_candidates) return;
         present_.reset();
         for (size_t i = 0; i < n; ++i) {
@@ -114,6 +115,7 @@ public:
     [[nodiscard]] bool run(Pool& pool, uint32_t width, std::span<const S9aPick> picks,
                            std::span<S9aPickResult> out, uint32_t seed, uint32_t start) noexcept {
         new_rows_ = 0;
+        vector_tiles_ = 0;
         if (!dense_ || picks.empty() || picks.size() > max_picks || out.size() != picks.size() ||
             !width) return false;
         for (const auto& request : picks) {
@@ -123,6 +125,21 @@ public:
                 return false;
         }
         const auto size = static_cast<uint32_t>(picks.size());
+        // A first synchronous pick may be the only one. Defer copying the
+        // handles until this immutable slice has another request.
+        if (try_compact_ && !compact_active_ && (picked_from_slice_ || size > 1)) {
+            try_compact_ = false;
+            if (compact_capacity_ < count_) {
+                if (auto* p = new (std::nothrow) uint32_t[count_]) {
+                    compact_handles_.reset(p);
+                    compact_capacity_ = count_;
+                }
+            }
+            if (compact_capacity_ >= count_) {
+                s9a_pack_handles({dense_, count_}, compact_handles_.get());
+                compact_active_ = true;
+            }
+        }
         // Keep the synchronous cache small. Never evict a row in use by this call.
         if (used_ + size > (size == 1 ? 8u : max_picks)) used_ = 0;
         const uint32_t old = used_;
@@ -158,6 +175,9 @@ public:
             if (!graph.add(&finish, this, lane, prefix)) { used_ = old; return false; }
         }
         if (!graph.run(pool, lanes)) { used_ = old; return false; }
+        if (compact_active_) {
+            for (uint32_t i = 0; i < parts; ++i) vector_tiles_ += part_tiles_[i];
+        }
         if (size == 1) {
             S9aPickResult best;
             for (uint32_t i = 0; i < stripes_; ++i)
@@ -165,6 +185,7 @@ public:
             best.next_count = partial_[stripes_ - 1].next_count;
             out[0] = best;
         }
+        picked_from_slice_ = true;
         picks_ = {};
         out_ = {};
         new_rows_ = fresh;
@@ -172,6 +193,7 @@ public:
     }
 
     uint32_t new_rows() const noexcept { return new_rows_; }
+    uint32_t vector_tiles() const noexcept { return vector_tiles_; }
 
 private:
     struct Row {
@@ -239,22 +261,28 @@ private:
         }
     }
 
-    S9aPickResult reduce(uint32_t idx, uint32_t lo, uint32_t hi, uint32_t cursor) const noexcept {
+    S9aPickResult reduce(uint32_t idx, uint32_t lo, uint32_t hi,
+                         uint32_t cursor, uint32_t part) noexcept {
         const auto& row = rows_[group_[idx]];
-        const auto& pick = picks_[idx];
-        S9aPickResult best;
-        for (uint32_t i = lo; i < hi; ++i) {
-            if (!row.valid[i]) continue;
-            const uint32_t rnd = s9a_eval_random_at(seed_, cursor++);
-            const auto jitter = s9a_fixed_mul_exact(pick.jitter, rnd % 100000u);
-            const auto multiplier = static_cast<int64_t>(
-                static_cast<uint64_t>(jitter) + static_cast<uint64_t>(s9a_rva::kFixedPointScale));
-            auto value = s9a_fixed_mul_exact(row.scores[i], multiplier);
-            const auto handle = dense_[i].ship_handle;
-            if (pick.apply_sticky && handle == pick.sticky_handle)
-                value = s9a_fixed_mul_exact(value, pick.sticky);
-            if (value > best.score) { best.score = value; best.handle = handle; }
+        const auto& p = picks_[idx];
+        const S9aOrderedPick pick{seed_, p.jitter, p.sticky, p.sticky_handle, p.apply_sticky};
+        if (compact_active_) {
+            part_tiles_[part] = 0;
+            uint32_t draws = 0;
+            if (picks_.size() == 1) draws = row.draws[part];
+            else for (uint32_t s = 0; s < stripes_; ++s) draws += row.draws[s];
+            if (draws * 2 >= hi - lo && hi - lo >= ordered_avx2::tile_width &&
+                pick.jitter >= -ordered_avx2::jitter_limit && pick.jitter <= ordered_avx2::jitter_limit) {
+                uint32_t tiles = 0;
+                auto result = s9a_reduce_avx2(pick, row.scores.get() + lo, row.valid.get() + lo,
+                                              compact_handles_.get() + lo, hi - lo, cursor, tiles);
+                part_tiles_[part] = tiles;
+                return result;
+            }
         }
+        S9aPickResult best;
+        for (uint32_t i = lo; i < hi; ++i)
+            if (row.valid[i]) s9a_consider_ordered(pick, cursor, dense_[i].ship_handle, row.scores[i], best);
         best.next_count = cursor;
         return best;
     }
@@ -263,10 +291,10 @@ private:
         auto& b = *static_cast<S9aBatch*>(ctx);
         if (b.picks_.size() == 1) {
             for (auto s = lane; s < b.stripes_; s += b.lanes_)
-                b.partial_[s] = b.reduce(0, b.boundary(s), b.boundary(s + 1), b.offset_[s]);
+                b.partial_[s] = b.reduce(0, b.boundary(s), b.boundary(s + 1), b.offset_[s], s);
         } else {
             for (auto i = lane; i < b.picks_.size(); i += b.lanes_)
-                b.out_[i] = b.reduce(i, 0, b.count_, b.offset_[i]);
+                b.out_[i] = b.reduce(i, 0, b.count_, b.offset_[i], i);
         }
     }
 
@@ -275,6 +303,13 @@ private:
     const S9aDenseCandidate* dense_ = nullptr;
     uint32_t count_ = 0, stripes_ = 0, used_ = 0, new_rows_ = 0;
     Row rows_[max_picks];
+    std::unique_ptr<uint32_t[]> compact_handles_;
+    size_t compact_capacity_ = 0;
+    bool compact_active_ = false;
+    bool try_compact_ = false;
+    bool picked_from_slice_ = false;
+    uint32_t vector_tiles_ = 0;
+    uint32_t part_tiles_[max_picks];
 
     std::span<const S9aPick> picks_;
     std::span<S9aPickResult> out_;

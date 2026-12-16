@@ -2,7 +2,7 @@
 #define NOMINMAX
 #endif
 
-#include "s9a_batch_checks.h"
+#include "s9a_simd_checks.h"
 #include "../src/config.h"
 #include "../src/hook.h"
 #include "../src/opt_s9a_phase4_fleet.h"
@@ -1249,7 +1249,7 @@ void write_prologue_stub(
 // [Test 3] Full Live Detour Battle Simulation + Parallel Worker + VERIFY=all
 // ============================================================================
 
-void run_test_live_detours_parallel_battle_and_verify(bool batch) {
+void run_test_live_detours_parallel_battle_and_verify(bool batch, bool simd = false) {
     std::printf("\n[Test 3] Live 6-Detour Multi-Empire Battle, Parallel Worker Sweep & VERIFY=all\n");
 
     init_mock_vtables();
@@ -1520,6 +1520,7 @@ void run_test_live_detours_parallel_battle_and_verify(bool batch) {
     std::memcpy(world->game_state + 0xC4u, &day_counter, sizeof(uint32_t));
 
     SetEnvironmentVariableW(L"MTS_OPT_S9A_BATCH", batch ? L"1" : L"0");
+    SetEnvironmentVariableW(L"MTS_OPT_S9A_SIMD_REDUCE", simd ? L"1" : L"0");
     // Install all 6 Stage 9A detours with MTS_S9_COMBAT_VERIFY=all and 4 worker threads!
     SetEnvironmentVariableW(L"MTS_OPT_S9A_PHASE4", L"1");
     SetEnvironmentVariableW(L"MTS_S9A_PAR_MIN_TARGETS", L"256");
@@ -1655,6 +1656,8 @@ void run_test_live_detours_parallel_battle_and_verify(bool batch) {
     check_cond(batch ? st1.batch_picks > 0 && st1.batch_row_hits > 0 :
                        st1.batch_picks == 0 && st1.batch_row_hits == 0,
                "Opt-in scoring runs and shares base rows only when enabled");
+    check_cond((st1.simd_reduce_tiles > 0) == simd, "SIMD tiles match the selected battle profile");
+    std::printf("  SIMD tiles=%llu\n", static_cast<unsigned long long>(st1.simd_reduce_tiles));
     check_cond(world->stack_misaligned_count.load() == 0u,
                "Win64 16-byte stack alignment preserved across all 6 live detours & trampolines");
     check_cond(st1.verify_checks > 100u && st1.verify_mismatches == 0u,
@@ -1877,12 +1880,19 @@ void run_test_live_detours_parallel_battle_and_verify(bool batch) {
     SetEnvironmentVariableW(L"MTS_S9A_PAR_MIN_TARGETS", nullptr);
     SetEnvironmentVariableW(L"MTS_S9A_THREADS", nullptr);
     SetEnvironmentVariableW(L"MTS_OPT_S9A_BATCH", nullptr);
+    SetEnvironmentVariableW(L"MTS_OPT_S9A_SIMD_REDUCE", nullptr);
     SetEnvironmentVariableW(L"MTS_S9_COMBAT_VERIFY", nullptr);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-simd-reduce") == 0)
+        return simd_checks::bench_reduce();
+    if (argc == 3 && std::strcmp(argv[1], "--bench-simd") == 0) {
+        const int width = std::atoi(argv[2]);
+        return width > 0 && width <= 16 ? simd_checks::bench_integrated(static_cast<uint32_t>(width)) : 1;
+    }
     if (argc == 3 && std::strcmp(argv[1], "--bench-batch") == 0) {
         const int width = std::atoi(argv[2]);
         return width > 0 && width <= 16 ? batch_checks::benchmark(static_cast<uint32_t>(width)) : 1;
@@ -1893,7 +1903,9 @@ int main(int argc, char** argv) {
     run_test_pure_kernels_and_disabled_contract();
     run_test_live_detours_parallel_battle_and_verify(false);
     run_test_live_detours_parallel_battle_and_verify(true);
+    if (mts::s9::s9a_avx2_supported()) run_test_live_detours_parallel_battle_and_verify(true, true);
     batch_checks::run(check_cond);
+    simd_checks::run(check_cond);
 
     std::printf("\n=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

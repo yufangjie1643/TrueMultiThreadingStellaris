@@ -11,9 +11,19 @@ engine API and the existing path available until live verification is complete.
   ordering, concurrency, error handling and repeatability. Measure the integrated path.
 - [ ] 4. Measure daily-update hot loops and design a shared columnar snapshot.
 - [ ] 5. Track modifier invalidations and test incremental recomputation.
-- [ ] 6. Compare CPU and GPU kernels including transfers and synchronization.
+- [x] 6. Implement and benchmark the ordered AVX2 reducer and measure
+  a synchronous GPU RNG dispatch with transfers and readback.
+  See [stage 6 measurements and live gate](S9A_SIMD.md).
 - [ ] 7. Verify live parity, request sequences and actual game days per second
   on representative saves before enabling optimizations by default.
+
+## Other test branches
+
+- [x] Stage 3B [candidate-slot RNG](https://github.com/yufangjie1643/TrueMultiThreadingStellaris/tree/codex/s9a-slot-rng) has an offline prototype. It permits different combat results.
+- [x] Stages 4A and 4B cover [system access layout](https://github.com/yufangjie1643/TrueMultiThreadingStellaris/tree/codex/s5-data-layout) and [incremental scans](https://github.com/yufangjie1643/TrueMultiThreadingStellaris/tree/codex/s5-incremental).
+- [x] Stage 5 has a [ship modifier lookup prototype](https://github.com/yufangjie1643/TrueMultiThreadingStellaris/tree/codex/s5-modifier-reuse). Node-level invalidation remains open.
+- [ ] Verify each experiment using a supported game executable and matching saves.
+- [ ] Review each result before merging.
 
 ## Offline implementation
 
