@@ -1,6 +1,7 @@
 #include "hook.h"
 #include "opt_s5_daily.h"
 #include "s5_pass4_checks.h"
+#include "s5_pass4_delta_checks.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -204,6 +205,8 @@ void test_pacing_fixes() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--bench-pass4") == 0) return daily_checks::benchmark();
     if (argc == 2 && std::strcmp(argv[1], "--bench-pass4-hot") == 0) return daily_checks::benchmark<false>();
+    if (argc == 2 && std::strcmp(argv[1], "--bench-delta") == 0) return delta_checks::benchmark();
+    delta_checks::run(check);
     daily_checks::run(check);
     test_verify_table();
     test_fixed_mul_and_q7();

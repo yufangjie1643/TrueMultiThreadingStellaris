@@ -1,8 +1,8 @@
-# Stage 4 daily update experiment
+# Stage 4A daily update experiment
 
 **PENDING_LIVE** · Windows x64 · Stellaris 4.6.2 (9281) · based on main 1168877
 
-This branch isolates S5E3 Pass 4. It contains no S9A experiments. Pass 4
+For the optional stage 4B follow-up see [incremental access](S5_INCREMENTAL.md). Keep `MTS_OPT_S5_PASS4_DELTA=0` to isolate the layout below. It contains no S9A experiments. Pass 4
 recomputes a country's system access flags. The existing implementation
 already takes a system and fleet snapshot and caches six access decisions
 per owner within each country. Every country still hashes the same owner

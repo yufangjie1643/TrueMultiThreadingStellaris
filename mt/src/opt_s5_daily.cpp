@@ -4,6 +4,7 @@
 
 #include "opt_s5_daily.h"
 #include "s5_pass4_layout.h"
+#include "s5_pass4_delta.h"
 
 #include <immintrin.h>
 #include <intrin.h>
@@ -228,6 +229,15 @@ struct alignas(64) S5ThreadStats {
     uint64_t pass2_vis_fleets_fast     = 0;
     uint64_t pass4_indexed_batches     = 0;
     uint64_t pass4_index_fallbacks     = 0;
+    uint64_t pass4_delta_plans         = 0;
+    uint64_t pass4_delta_rejected      = 0;
+    uint64_t pass4_delta_cold          = 0;
+    uint64_t pass4_delta_warm          = 0;
+    uint64_t pass4_delta_fallbacks     = 0;
+    uint64_t pass4_delta_reused        = 0;
+    uint64_t pass4_delta_patched       = 0;
+    uint64_t pass4_delta_checks        = 0;
+    uint64_t pass4_delta_mismatches    = 0;
     uint64_t pass4_batches             = 0;
     uint64_t pass4_countries_fast      = 0;
     uint64_t pass4_cloak_probes_saved  = 0;
@@ -625,6 +635,9 @@ struct S5DailyState {
     // S5E3: Pass4 L2-resident snapshot
     bool enable_pass4_columns = false;
     pass4::Columns pass4_columns;
+    bool enable_pass4_delta = false;
+    std::unique_ptr<pass4::DeltaPlan> pass4_delta;
+    std::atomic<bool> pass4_delta_disabled{false};
     std::vector<S5Pass4SysSnap>   pass4_sys;
     std::vector<S5Pass4FleetSnap> pass4_fleets;
 
@@ -3158,7 +3171,8 @@ struct PdxU16ArrRaw {
     int32_t   size;
 };
 
-void compute_country_sys_access_from_snap(void* country, int32_t dim, bool indexed) {
+void compute_country_sys_access_from_snap(void* country, int32_t dim, bool indexed,
+                                          pass4::DeltaPlan* delta, uint32_t reader) {
     auto* const cb      = static_cast<uint8_t*>(country);
     auto* const out_arr = reinterpret_cast<PdxU16ArrRaw*>(cb + s5_daily_rva::kCountrySysAccessArrOff);
 
@@ -3358,10 +3372,35 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim, bool index
         }
         return mask;
     };
-    if (indexed) pass4::scan<true>(sys_snaps, g_s5.pass4_columns, out_data, visit, access);
-    else pass4::scan<false>(sys_snaps, g_s5.pass4_columns, out_data, visit, access);
-
     S5ThreadStats* const st = get_s5_stats();
+    bool applied = false;
+    if (delta && !g_s5.pass4_delta_disabled.load(std::memory_order_relaxed)) {
+        auto handles = [&](size_t offset, int32_t count) -> std::span<const uint32_t> {
+            if (count <= 0) return {};
+            return {*reinterpret_cast<const uint32_t* const*>(cb + offset), static_cast<size_t>(count)};
+        };
+        const pass4::DeltaInputs in{
+            vis_bytes, vis_len, full_vis, min_vis2, has_ev1, fow_mode,
+            handles(s5_daily_rva::kCountryBlockedDataOff, blk_cnt),
+            handles(s5_daily_rva::kCountryRestrictDataOff, res_cnt)
+        };
+        pass4::DeltaStats stats{};
+        const auto handle = *reinterpret_cast<const uint32_t*>(cb + s5_daily_rva::kCountryHandleOff);
+        applied = delta->apply(reader, reinterpret_cast<uintptr_t>(country), handle, sys_snaps,
+                               g_s5.pass4_columns, in, out_data, visit, access, stats);
+        if (!applied) ++st->pass4_delta_fallbacks;
+        else {
+            if (stats.cold) ++st->pass4_delta_cold;
+            else ++st->pass4_delta_warm;
+            st->pass4_delta_reused += stats.reused;
+            st->pass4_delta_patched += stats.patched;
+        }
+    }
+    if (!applied) {
+        if (indexed) pass4::scan<true>(sys_snaps, g_s5.pass4_columns, out_data, visit, access);
+        else pass4::scan<false>(sys_snaps, g_s5.pass4_columns, out_data, visit, access);
+    }
+
     ++st->pass4_countries_fast;
     st->pass4_cloak_probes_saved += cloak_probes_saved;
 
@@ -3369,10 +3408,16 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim, bool index
         std::vector<uint16_t> fast_snap(out_data, out_data + dim);
         g_s5.fn_sys_access(country);
         ++st->verify_checks;
-        if (out_arr->size != dim || (out_arr->data && std::memcmp(fast_snap.data(), out_arr->data, static_cast<size_t>(dim) * 2u) != 0)) {
+        if (applied) ++st->pass4_delta_checks;
+        if (out_arr->size != dim || !out_arr->data ||
+            std::memcmp(fast_snap.data(), out_arr->data, static_cast<size_t>(dim) * 2u) != 0) {
             ++st->verify_mismatches;
+            if (applied) {
+                ++st->pass4_delta_mismatches;
+                g_s5.pass4_delta_disabled.store(true, std::memory_order_relaxed);
+            }
             if (g_s5.verify_logs_emitted.fetch_add(1u, std::memory_order_relaxed) < 20u) {
-                for (int32_t k = 0; k < dim; ++k) {
+                for (int32_t k = 0; k < dim && k < out_arr->size; ++k) {
                     if (out_arr->data && fast_snap[static_cast<size_t>(k)] != out_arr->data[k]) {
                         s5_logf("OPT_S5_DAILY VERIFY MISMATCH [S5E3 Pass4]: sys_idx=%d fast=0x%04x van=0x%04x",
                                 k, fast_snap[static_cast<size_t>(k)], out_arr->data[k]);
@@ -3385,6 +3430,7 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim, bool index
 }
 
 struct S5Pass4Job {
+    pass4::DeltaPlan*    delta;
     bool                 indexed;
     void* const*         countries;
     int32_t              begin;
@@ -3408,7 +3454,8 @@ void s5_pass4_worker(void* raw_ctx, uint32_t /*wi*/, uint32_t /*nw*/) {
             *reinterpret_cast<int32_t*>(tls_slot + 0x10u) = i;
             void* country = ctx->countries[i];
             if (country) {
-                compute_country_sys_access_from_snap(country, ctx->dim, ctx->indexed);
+                compute_country_sys_access_from_snap(country, ctx->dim, ctx->indexed, ctx->delta,
+                                                     static_cast<uint32_t>(i - ctx->begin));
                 g_s5.fn_bypass_access(country);
             }
         }
@@ -3451,6 +3498,15 @@ void __fastcall detour_pass4_dispatch(void* range_ctx, void* ctx_ptr, void* task
                       g_s5.pass4_columns.build(g_s5.pass4_sys);
         if (job.indexed) ++get_s5_stats()->pass4_indexed_batches;
         else ++get_s5_stats()->pass4_index_fallbacks;
+        if (job.indexed && g_s5.enable_pass4_delta &&
+            !g_s5.pass4_delta_disabled.load(std::memory_order_relaxed)) {
+            if (!g_s5.pass4_delta) g_s5.pass4_delta.reset(new (std::nothrow) pass4::DeltaPlan);
+            if (g_s5.pass4_delta && g_s5.pass4_delta->try_prepare(
+                    g_s5.pass4_sys, g_s5.pass4_columns, static_cast<uint32_t>(dim))) {
+                job.delta = g_s5.pass4_delta.get();
+                ++get_s5_stats()->pass4_delta_plans;
+            } else ++get_s5_stats()->pass4_delta_rejected;
+        }
     }
     job.countries  = countries;
     job.begin      = begin;
@@ -3871,6 +3927,15 @@ S5DailyStatsSnapshot get_opt_s5_daily_stats() {
         s.pass2_vis_fleets_fast     += t.pass2_vis_fleets_fast;
         s.pass4_indexed_batches    += t.pass4_indexed_batches;
         s.pass4_index_fallbacks    += t.pass4_index_fallbacks;
+        s.pass4_delta_plans        += t.pass4_delta_plans;
+        s.pass4_delta_rejected     += t.pass4_delta_rejected;
+        s.pass4_delta_cold         += t.pass4_delta_cold;
+        s.pass4_delta_warm         += t.pass4_delta_warm;
+        s.pass4_delta_fallbacks    += t.pass4_delta_fallbacks;
+        s.pass4_delta_reused       += t.pass4_delta_reused;
+        s.pass4_delta_patched      += t.pass4_delta_patched;
+        s.pass4_delta_checks       += t.pass4_delta_checks;
+        s.pass4_delta_mismatches   += t.pass4_delta_mismatches;
         s.pass4_batches             += t.pass4_batches;
         s.pass4_countries_fast      += t.pass4_countries_fast;
         s.pass4_cloak_probes_saved  += t.pass4_cloak_probes_saved;
@@ -3909,6 +3974,8 @@ OptModuleResult init_opt_s5_daily(const MtContext& ctx) {
     g_s5.enable_fleetpar  = mts_env_bool(L"MTS_OPT_S5_DAILY_FLEETPAR",  true);
     g_s5.enable_modifier  = mts_env_bool(L"MTS_OPT_S5_DAILY_MODIFIER",  true);
     g_s5.enable_pass4_columns = mts_env_bool(L"MTS_OPT_S5_PASS4_COLUMNS", false);
+    g_s5.enable_pass4_delta = mts_env_bool(L"MTS_OPT_S5_PASS4_DELTA", false);
+    g_s5.pass4_delta_disabled.store(false, std::memory_order_relaxed);
     g_s5.enable_sensor    = mts_env_bool(L"MTS_OPT_S5_DAILY_SENSOR",    true);
 
     // Calibrate ~1.0 ms RDTSC threshold (~3.5M cycles at 3.5 GHz) for S5A7 QPC throttle
@@ -4124,6 +4191,7 @@ OptModuleResult init_opt_s5_daily(const MtContext& ctx) {
 void shutdown_opt_s5_daily(bool process_terminating) {
     g_s5.pool.shutdown(process_terminating);
     if (!process_terminating) {
+        g_s5.pass4_delta.reset();
         delete[] g_s5.ship_recalc_epoch;
         g_s5.ship_recalc_epoch = nullptr;
         delete[] g_s5.cloak_shadows;
@@ -4183,6 +4251,15 @@ void append_opt_s5_daily_json(char* buf, size_t buf_cap, size_t* pos) {
         "      \"pass2_vis_fleets_fast\": %llu,\n"
         "      \"pass4_indexed_batches\": %llu,\n"
         "      \"pass4_index_fallbacks\": %llu,\n"
+        "      \"pass4_delta_plans\": %llu,\n"
+        "      \"pass4_delta_rejected\": %llu,\n"
+        "      \"pass4_delta_cold\": %llu,\n"
+        "      \"pass4_delta_warm\": %llu,\n"
+        "      \"pass4_delta_fallbacks\": %llu,\n"
+        "      \"pass4_delta_reused\": %llu,\n"
+        "      \"pass4_delta_patched\": %llu,\n"
+        "      \"pass4_delta_checks\": %llu,\n"
+        "      \"pass4_delta_mismatches\": %llu,\n"
         "      \"pass4_batches\": %llu,\n"
         "      \"pass4_countries_fast\": %llu,\n"
         "      \"pass4_cloak_probes_saved\": %llu,\n"
@@ -4230,6 +4307,15 @@ void append_opt_s5_daily_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(s.pass2_vis_fleets_fast),
         static_cast<unsigned long long>(s.pass4_indexed_batches),
         static_cast<unsigned long long>(s.pass4_index_fallbacks),
+        static_cast<unsigned long long>(s.pass4_delta_plans),
+        static_cast<unsigned long long>(s.pass4_delta_rejected),
+        static_cast<unsigned long long>(s.pass4_delta_cold),
+        static_cast<unsigned long long>(s.pass4_delta_warm),
+        static_cast<unsigned long long>(s.pass4_delta_fallbacks),
+        static_cast<unsigned long long>(s.pass4_delta_reused),
+        static_cast<unsigned long long>(s.pass4_delta_patched),
+        static_cast<unsigned long long>(s.pass4_delta_checks),
+        static_cast<unsigned long long>(s.pass4_delta_mismatches),
         static_cast<unsigned long long>(s.pass4_batches),
         static_cast<unsigned long long>(s.pass4_countries_fast),
         static_cast<unsigned long long>(s.pass4_cloak_probes_saved),

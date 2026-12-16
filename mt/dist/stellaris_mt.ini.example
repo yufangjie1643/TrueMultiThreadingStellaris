@@ -228,6 +228,7 @@ MTS_MT_LOG         = stellaris_mt.log
 # MTS_OPT_S5_DAILY_MODMERGE  = 1
 # MTS_OPT_S5_DAILY_SENSOR    = 1
 # MTS_OPT_S5_PASS4_COLUMNS   = 0   # Experimental 4.6.2 compact system scan and shared owner index
+# MTS_OPT_S5_PASS4_DELTA     = 0   # Experimental sparse updates. Requires PASS4_COLUMNS=1.
 # MTS_OPT_S5_FLEET_MIDTICK   = 1   # v4.6.2 64-fleet DailyUpdateSerial mid-tick render checkpoint
 # MTS_OPT_V314_POPS_JOBMEMO  = 0   # v3.14 cross-call CPop::CalcJobWeights cache (default 0 for 100% mod parity)
 # MTS_OPT_S6_RENDER_GUI        = 1

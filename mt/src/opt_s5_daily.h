@@ -323,6 +323,15 @@ struct S5DailyStatsSnapshot {
     uint64_t pass2_vis_fleets_fast     = 0;
     uint64_t pass4_indexed_batches     = 0;
     uint64_t pass4_index_fallbacks     = 0;
+    uint64_t pass4_delta_plans         = 0;
+    uint64_t pass4_delta_rejected      = 0;
+    uint64_t pass4_delta_cold          = 0;
+    uint64_t pass4_delta_warm          = 0;
+    uint64_t pass4_delta_fallbacks     = 0;
+    uint64_t pass4_delta_reused        = 0;
+    uint64_t pass4_delta_patched       = 0;
+    uint64_t pass4_delta_checks        = 0;
+    uint64_t pass4_delta_mismatches    = 0;
     uint64_t pass4_batches             = 0;
     uint64_t pass4_countries_fast      = 0;
     uint64_t pass4_cloak_probes_saved  = 0;
