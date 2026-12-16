@@ -321,6 +321,8 @@ struct S5DailyStatsSnapshot {
     uint64_t cloak_upd_fallbacks       = 0;
     uint64_t pass2_batches             = 0;
     uint64_t pass2_vis_fleets_fast     = 0;
+    uint64_t pass4_indexed_batches     = 0;
+    uint64_t pass4_index_fallbacks     = 0;
     uint64_t pass4_batches             = 0;
     uint64_t pass4_countries_fast      = 0;
     uint64_t pass4_cloak_probes_saved  = 0;

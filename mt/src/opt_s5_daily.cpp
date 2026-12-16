@@ -3,6 +3,7 @@
 #endif
 
 #include "opt_s5_daily.h"
+#include "s5_pass4_layout.h"
 
 #include <immintrin.h>
 #include <intrin.h>
@@ -225,6 +226,8 @@ struct alignas(64) S5ThreadStats {
     uint64_t cloak_upd_fallbacks       = 0;
     uint64_t pass2_batches             = 0;
     uint64_t pass2_vis_fleets_fast     = 0;
+    uint64_t pass4_indexed_batches     = 0;
+    uint64_t pass4_index_fallbacks     = 0;
     uint64_t pass4_batches             = 0;
     uint64_t pass4_countries_fast      = 0;
     uint64_t pass4_cloak_probes_saved  = 0;
@@ -495,16 +498,7 @@ struct S5Pass4FleetSnap {
     uint8_t pad[3];
 };
 
-struct S5Pass4SysSnap {
-    void*    sys_ptr;
-    void*    owner_ptr;
-    uint32_t sys_handle;
-    int32_t  sys_idx;
-    uint32_t fleet_off;
-    uint16_t fleet_cnt;
-    uint8_t  sb_bit4;
-    uint8_t  has_cloaked_fleet;
-};
+using pass4::S5Pass4SysSnap;
 
 // ============================================================================
 // Module Global State
@@ -629,6 +623,8 @@ struct S5DailyState {
     S5Pass2Snapshot        pass2_snap;
 
     // S5E3: Pass4 L2-resident snapshot
+    bool enable_pass4_columns = false;
+    pass4::Columns pass4_columns;
     std::vector<S5Pass4SysSnap>   pass4_sys;
     std::vector<S5Pass4FleetSnap> pass4_fleets;
 
@@ -3155,37 +3151,6 @@ bool build_pass4_snapshot(int32_t* out_dim) {
     return true;
 }
 
-struct S5AccessOwnerCache {
-    static constexpr size_t kCap  = 512u;
-    static constexpr size_t kMask = kCap - 1u;
-    void*   keys[kCap];
-    uint8_t masks[kCap];
-    uint8_t used[kCap];
-
-    void clear() noexcept { std::memset(used, 0, sizeof(used)); }
-
-    inline bool lookup(void* owner, uint8_t* out_mask) const noexcept {
-        const size_t slot = (reinterpret_cast<uintptr_t>(owner) * 11400714819323198485ULL) >> (64 - 9);
-        for (size_t p = 0; p < 16u; ++p) {
-            const size_t idx = (slot + p) & kMask;
-            if (!used[idx]) return false;
-            if (keys[idx] == owner) { *out_mask = masks[idx]; return true; }
-        }
-        return false;
-    }
-
-    inline void insert(void* owner, uint8_t mask) noexcept {
-        const size_t slot = (reinterpret_cast<uintptr_t>(owner) * 11400714819323198485ULL) >> (64 - 9);
-        for (size_t p = 0; p < 16u; ++p) {
-            const size_t idx = (slot + p) & kMask;
-            if (!used[idx] || keys[idx] == owner) {
-                keys[idx] = owner; masks[idx] = mask; used[idx] = 1u;
-                return;
-            }
-        }
-    }
-};
-
 struct PdxU16ArrRaw {
     void*     vtable;
     uint16_t* data;
@@ -3193,7 +3158,7 @@ struct PdxU16ArrRaw {
     int32_t   size;
 };
 
-void compute_country_sys_access_from_snap(void* country, int32_t dim) {
+void compute_country_sys_access_from_snap(void* country, int32_t dim, bool indexed) {
     auto* const cb      = static_cast<uint8_t*>(country);
     auto* const out_arr = reinterpret_cast<PdxU16ArrRaw*>(cb + s5_daily_rva::kCountrySysAccessArrOff);
 
@@ -3276,24 +3241,22 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
     const bool     min_vis2 = !(ctype && (((*reinterpret_cast<const uint32_t*>(ctype + 0x80u)) >> 21) & 1u) != 0u);
     const bool     has_ev1  = (*reinterpret_cast<const int32_t*>(cb + s5_daily_rva::kCountryExtraVis1CountOff) > 0);
 
-    auto get_vis_fast = [&](const S5Pass4SysSnap& s) noexcept -> uint8_t {
-        uint8_t v = full_vis ? 4u : ((s.sys_idx < vis_len && vis_bytes) ? vis_bytes[s.sys_idx] : 0u);
+    auto get_vis_fast = [&](int32_t idx, const S5Pass4SysSnap& cold) noexcept -> uint8_t {
+        uint8_t v = full_vis ? 4u : ((idx < vis_len && vis_bytes) ? vis_bytes[idx] : 0u);
         if (min_vis2) return (v < 2u) ? 2u : v;
         if (v != 0u) return v;
-        if (has_ev1) return g_s5.fn_get_sys_vis(country, s.sys_ptr);
+        if (has_ev1) return g_s5.fn_get_sys_vis(country, cold.sys_ptr);
         return 0u;
     };
 
-    S5AccessOwnerCache owner_cache;
-    owner_cache.clear();
     uint16_t* const out_data = out_arr->data;
     const auto& sys_snaps = g_s5.pass4_sys;
     const auto& flt_snaps = g_s5.pass4_fleets;
     uint64_t cloak_probes_saved = 0;
 
-    for (const auto& s : sys_snaps) {
+    auto visit = [&](const auto& s, void* owner, const S5Pass4SysSnap& cold) -> uint16_t {
         uint16_t flags = 0u;
-        if (s.owner_ptr != country && t_blk_gen[static_cast<size_t>(s.sys_idx)] == gen) {
+        if (owner != country && t_blk_gen[static_cast<size_t>(s.sys_idx)] == gen) {
             flags |= 1u;
         }
 
@@ -3301,7 +3264,7 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
         bool vis_done = false;
 
         if (has_sensors) {
-            vis = get_vis_fast(s);
+            vis = get_vis_fast(s.sys_idx, cold);
             vis_done = true;
 
             if (vis >= 3u) {
@@ -3319,7 +3282,7 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
                         if (f.is_cloaked) {
                             if (g_s5.fn_fleet_cloaked_to(f.fleet_ptr, country)) {
                                 if (!cloak_queried) {
-                                    cloak_det = g_s5.fn_cloak_det(cb + s5_daily_rva::kCountryCloakDetectOff, s.sys_handle);
+                                    cloak_det = g_s5.fn_cloak_det(cb + s5_daily_rva::kCountryCloakDetectOff, cold.sys_handle);
                                     cloak_queried = true;
                                 }
                                 if (cloak_det < f.cloak_strength) continue;
@@ -3336,10 +3299,10 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
                     }
                 }
             } else if (vis >= 1u) {
-                if (g_s5.fn_is_hostile(s.owner_ptr, country)) {
+                if (g_s5.fn_is_hostile(owner, country)) {
                     flags |= 2u;
                 } else if (has_players && !ai_obs_flag) {
-                    const uint8_t* intel = static_cast<const uint8_t*>(g_s5.fn_get_intel(country, s.sys_ptr));
+                    const uint8_t* intel = static_cast<const uint8_t*>(g_s5.fn_get_intel(country, cold.sys_ptr));
                     if (intel && *reinterpret_cast<const int32_t*>(intel + 0x24u) != 0) {
                         flags |= 2u;
                     }
@@ -3357,7 +3320,7 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
                         if (f.is_cloaked) {
                             if (g_s5.fn_fleet_cloaked_to(f.fleet_ptr, country)) {
                                 if (!cloak_queried) {
-                                    cloak_det = g_s5.fn_cloak_det(cb + s5_daily_rva::kCountryCloakDetectOff, s.sys_handle);
+                                    cloak_det = g_s5.fn_cloak_det(cb + s5_daily_rva::kCountryCloakDetectOff, cold.sys_handle);
                                     cloak_queried = true;
                                 }
                                 if (cloak_det < f.cloak_strength) continue;
@@ -3375,7 +3338,7 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
         }
 
         if (fow_mode) {
-            if (!vis_done) vis = get_vis_fast(s);
+            if (!vis_done) vis = get_vis_fast(s.sys_idx, cold);
             if (vis < 1u) flags |= 4u;
         }
         if (t_res_gen[static_cast<size_t>(s.sys_idx)] == gen) {
@@ -3385,18 +3348,18 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
             flags |= 0x10u;
         }
 
-        uint8_t access_mask = 0u;
-        if (!owner_cache.lookup(s.owner_ptr, &access_mask)) {
-            for (int32_t b = 0; b < 6; ++b) {
-                if (g_s5.fn_has_access(country, b, s.owner_ptr, nullptr)) {
-                    access_mask |= static_cast<uint8_t>(1u << b);
-                }
-            }
-            owner_cache.insert(s.owner_ptr, access_mask);
+        return flags;
+    };
+    auto access = [&](void* owner) {
+        uint8_t mask = 0;
+        for (int32_t b = 0; b < 6; ++b) {
+            if (g_s5.fn_has_access(country, b, owner, nullptr))
+                mask |= static_cast<uint8_t>(1u << b);
         }
-        flags |= static_cast<uint16_t>(static_cast<uint16_t>(access_mask) << 8);
-        out_data[s.sys_idx] = flags;
-    }
+        return mask;
+    };
+    if (indexed) pass4::scan<true>(sys_snaps, g_s5.pass4_columns, out_data, visit, access);
+    else pass4::scan<false>(sys_snaps, g_s5.pass4_columns, out_data, visit, access);
 
     S5ThreadStats* const st = get_s5_stats();
     ++st->pass4_countries_fast;
@@ -3422,6 +3385,7 @@ void compute_country_sys_access_from_snap(void* country, int32_t dim) {
 }
 
 struct S5Pass4Job {
+    bool                 indexed;
     void* const*         countries;
     int32_t              begin;
     int32_t              end;
@@ -3444,7 +3408,7 @@ void s5_pass4_worker(void* raw_ctx, uint32_t /*wi*/, uint32_t /*nw*/) {
             *reinterpret_cast<int32_t*>(tls_slot + 0x10u) = i;
             void* country = ctx->countries[i];
             if (country) {
-                compute_country_sys_access_from_snap(country, ctx->dim);
+                compute_country_sys_access_from_snap(country, ctx->dim, ctx->indexed);
                 g_s5.fn_bypass_access(country);
             }
         }
@@ -3465,7 +3429,13 @@ void __fastcall detour_pass4_dispatch(void* range_ctx, void* ctx_ptr, void* task
     const uint8_t* arr = *reinterpret_cast<const uint8_t* const*>(ctx_ptr);
     void* const* countries = arr ? *reinterpret_cast<void* const* const*>(arr + 0x08u) : nullptr;
     int32_t dim = 0;
-    if (!countries || !build_pass4_snapshot(&dim) || !g_s5.pool.try_acquire_dispatch()) {
+    // Acquire ownership before touching shared vectors used by an active dispatch.
+    if (!countries || !g_s5.pool.try_acquire_dispatch()) {
+        g_s5.orig_pass4_dispatch(range_ctx, ctx_ptr, task_pool, r9);
+        return;
+    }
+    if (!build_pass4_snapshot(&dim)) {
+        g_s5.pool.release_dispatch();
         g_s5.orig_pass4_dispatch(range_ctx, ctx_ptr, task_pool, r9);
         return;
     }
@@ -3476,6 +3446,12 @@ void __fastcall detour_pass4_dispatch(void* range_ctx, void* ctx_ptr, void* task
     }
 
     S5Pass4Job job{};
+    if (g_s5.enable_pass4_columns) {
+        job.indexed = pass4::enough_readers(countries, begin, end) &&
+                      g_s5.pass4_columns.build(g_s5.pass4_sys);
+        if (job.indexed) ++get_s5_stats()->pass4_indexed_batches;
+        else ++get_s5_stats()->pass4_index_fallbacks;
+    }
     job.countries  = countries;
     job.begin      = begin;
     job.end        = end;
@@ -3893,6 +3869,8 @@ S5DailyStatsSnapshot get_opt_s5_daily_stats() {
         s.cloak_upd_fallbacks       += t.cloak_upd_fallbacks;
         s.pass2_batches             += t.pass2_batches;
         s.pass2_vis_fleets_fast     += t.pass2_vis_fleets_fast;
+        s.pass4_indexed_batches    += t.pass4_indexed_batches;
+        s.pass4_index_fallbacks    += t.pass4_index_fallbacks;
         s.pass4_batches             += t.pass4_batches;
         s.pass4_countries_fast      += t.pass4_countries_fast;
         s.pass4_cloak_probes_saved  += t.pass4_cloak_probes_saved;
@@ -3930,6 +3908,7 @@ OptModuleResult init_opt_s5_daily(const MtContext& ctx) {
     g_s5.enable_shipstats     = mts_env_bool(L"MTS_OPT_S5_DAILY_SHIPSTATS", true);
     g_s5.enable_fleetpar  = mts_env_bool(L"MTS_OPT_S5_DAILY_FLEETPAR",  true);
     g_s5.enable_modifier  = mts_env_bool(L"MTS_OPT_S5_DAILY_MODIFIER",  true);
+    g_s5.enable_pass4_columns = mts_env_bool(L"MTS_OPT_S5_PASS4_COLUMNS", false);
     g_s5.enable_sensor    = mts_env_bool(L"MTS_OPT_S5_DAILY_SENSOR",    true);
 
     // Calibrate ~1.0 ms RDTSC threshold (~3.5M cycles at 3.5 GHz) for S5A7 QPC throttle
@@ -4202,6 +4181,8 @@ void append_opt_s5_daily_json(char* buf, size_t buf_cap, size_t* pos) {
         "      \"cloak_upd_fallbacks\": %llu,\n"
         "      \"pass2_batches\": %llu,\n"
         "      \"pass2_vis_fleets_fast\": %llu,\n"
+        "      \"pass4_indexed_batches\": %llu,\n"
+        "      \"pass4_index_fallbacks\": %llu,\n"
         "      \"pass4_batches\": %llu,\n"
         "      \"pass4_countries_fast\": %llu,\n"
         "      \"pass4_cloak_probes_saved\": %llu,\n"
@@ -4247,6 +4228,8 @@ void append_opt_s5_daily_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(s.cloak_upd_fallbacks),
         static_cast<unsigned long long>(s.pass2_batches),
         static_cast<unsigned long long>(s.pass2_vis_fleets_fast),
+        static_cast<unsigned long long>(s.pass4_indexed_batches),
+        static_cast<unsigned long long>(s.pass4_index_fallbacks),
         static_cast<unsigned long long>(s.pass4_batches),
         static_cast<unsigned long long>(s.pass4_countries_fast),
         static_cast<unsigned long long>(s.pass4_cloak_probes_saved),
