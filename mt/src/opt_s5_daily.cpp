@@ -3,6 +3,7 @@
 #endif
 
 #include "opt_s5_daily.h"
+#include "s5_modifier_lookup.h"
 
 #include <immintrin.h>
 #include <intrin.h>
@@ -207,6 +208,12 @@ struct alignas(64) S5ThreadStats {
     uint64_t calc_power_fallback       = 0;
     uint64_t hsa_carry_hits            = 0;
     uint64_t hsa_carry_misses          = 0;
+    uint64_t modifier_reuse_adjusted    = 0;
+    uint64_t modifier_reuse_hits         = 0;
+    uint64_t modifier_reuse_throttled    = 0;
+    uint64_t modifier_reuse_builds       = 0;
+    uint64_t modifier_reuse_checks       = 0;
+    uint64_t modifier_reuse_mismatches   = 0;
 
     uint64_t fleet_par_lpt_batches     = 0;
     uint64_t fleet_par_fleets_run      = 0;
@@ -519,6 +526,8 @@ struct S5DailyState {
     bool      enable_shipstats  = false;
     bool      enable_fleetpar   = false;
     bool      enable_modifier   = false;
+    bool      enable_modifier_reuse = false;
+    std::atomic<bool> modifier_reuse_disabled{false};
     bool      enable_sensor     = false;
     bool      has_avx2          = false;
     bool      verify_enabled    = false;
@@ -962,20 +971,10 @@ void __fastcall detour_fleet_daily_update_serial(void* fleet) {
 }
 
 // ============================================================================
+using s5::clamp_mod_val_s5;
+
 // S5B: Fused Ship Regen (0x00dd8ee0) & Power/MaxHP Carry-Over (0x00bb4aa0 + 3x)
 // ============================================================================
-
-inline int64_t clamp_mod_val_s5(int64_t val, int32_t mod_id, const uint8_t* defs) noexcept {
-    if (defs && mod_id >= 0) {
-        const uint32_t flags = *reinterpret_cast<const uint32_t*>(
-            defs + static_cast<size_t>(mod_id) * s5_daily_rva::kModDefStride + s5_daily_rva::kModDefFlagsOff);
-        if ((flags >> 5) & 1u) {
-            if (val < 0) return 0;
-            if (val > s5_daily_rva::kFixedPointOne) return s5_daily_rva::kFixedPointOne;
-        }
-    }
-    return val;
-}
 
 // Per-thread immutable CShipSize* -> mapped modifier IDs cache (static game data!)
 struct S5ShipSizeMapEntry {
@@ -1053,103 +1052,55 @@ inline const int32_t* get_hsa_mapped_ids(void* ship_size) noexcept {
     return e->hsa_mapped;
 }
 
-// O(1)-clear generation-stamped thread-local lookup for single-pass multi-ID CModifier reads.
-// Handles up to 32 target IDs in ONE pass over mod->ids[0..mod_cnt-1]!
-struct S5TlsModLut {
-    static constexpr uint32_t kLutSize = 16384u; // covers vanilla (<3000) + heavy modpacks (Gigastructures+NSC3+etc.)
-    uint16_t gen[kLutSize]{};
-    uint8_t  slot[kLutSize]{};
-    uint16_t cur_gen = 0u;
+thread_local std::unique_ptr<s5::ModifierLookup> t_s5_mod_lut_ptr;
 
-    void lookup_multi(
-        const int32_t* ids,
-        const int64_t* vals_stride16,
-        int32_t        mod_cnt,
-        const int32_t* targets,
-        int64_t*       out_vals,
-        uint32_t       num_targets,
-        const uint8_t* mod_defs) noexcept
-    {
-        for (uint32_t t = 0; t < num_targets; ++t) {
-            out_vals[t] = 0;
-        }
-        if (mod_cnt <= 0 || !ids || !vals_stride16 || num_targets == 0u) return;
-
-        ++cur_gen;
-        if (cur_gen == 0u) {
-            std::memset(gen, 0, sizeof(gen));
-            cur_gen = 1u;
-        }
-        const uint16_t g = cur_gen;
-
-        uint32_t overflow_mask = 0u;
-        uint32_t dup_mask      = 0u;
-        uint8_t  dup_parent[32]{};
-        bool     any_valid     = false;
-
-        for (uint32_t t = 0; t < num_targets; ++t) {
-            const int32_t id = targets[t];
-            if (id < 0) continue;
-            any_valid = true;
-            if (static_cast<uint32_t>(id) < kLutSize) {
-                if (gen[id] == g) {
-                    dup_mask |= (1u << t);
-                    dup_parent[t] = slot[id];
-                } else {
-                    gen[id]  = g;
-                    slot[id] = static_cast<uint8_t>(t);
-                }
-            } else {
-                overflow_mask |= (1u << t);
-            }
-        }
-        if (!any_valid) return;
-
-        for (int32_t i = 0; i < mod_cnt; ++i) {
-            const int32_t id = ids[i];
-            if (static_cast<uint32_t>(id) < kLutSize) {
-                if (gen[id] == g) {
-                    const uint8_t s = slot[id];
-                    const int64_t raw = vals_stride16[static_cast<size_t>(i) * 2u];
-                    out_vals[s] = clamp_mod_val_s5(raw, id, mod_defs);
-                    // Clear so duplicate entries in mod->ids (if any) keep first match like vanilla
-                    gen[id] = 0u;
-                }
-            } else if (overflow_mask != 0u) {
-                uint32_t om = overflow_mask;
-                while (om != 0u) {
-                    unsigned long t = 0;
-                    _BitScanForward(&t, om);
-                    om &= (om - 1u);
-                    if (id == targets[t]) {
-                        const int64_t raw = vals_stride16[static_cast<size_t>(i) * 2u];
-                        out_vals[t] = clamp_mod_val_s5(raw, id, mod_defs);
-                        overflow_mask &= ~(1u << t);
-                    }
-                }
-            }
-        }
-
-        // Propagate any duplicate target slots (e.g. if mapped_id == base_id or shared targets)
-        uint32_t dm = dup_mask;
-        while (dm != 0u) {
-            unsigned long t = 0;
-            _BitScanForward(&t, dm);
-            dm &= (dm - 1u);
-            out_vals[t] = out_vals[dup_parent[t]];
-        }
-    }
-};
-
-thread_local std::unique_ptr<S5TlsModLut> t_s5_mod_lut_ptr;
-
-inline S5TlsModLut& get_s5_mod_lut() {
-    S5TlsModLut* p = t_s5_mod_lut_ptr.get();
+inline s5::ModifierLookup& get_s5_mod_lut() {
+    s5::ModifierLookup* p = t_s5_mod_lut_ptr.get();
     if (!p) {
-        t_s5_mod_lut_ptr = std::make_unique<S5TlsModLut>();
+        t_s5_mod_lut_ptr = std::make_unique<s5::ModifierLookup>();
         p = t_s5_mod_lut_ptr.get();
     }
     return *p;
+}
+
+void lookup_ship_modifiers(const int32_t* ids, const int64_t* values, int32_t size,
+                           const int32_t* targets, int64_t* output,
+                           uint32_t count, const uint8_t* definitions) {
+    auto& scan = get_s5_mod_lut();
+    using Cache = s5::ModifierRowCache;
+    if (g_s5.enable_modifier_reuse && size >= Cache::min_rows && size <= Cache::max_rows &&
+        !g_s5.modifier_reuse_disabled.load(std::memory_order_relaxed)) {
+        static thread_local std::unique_ptr<Cache> cache;
+        if (!cache) cache.reset(new (std::nothrow) Cache);
+        if (cache) {
+            S5ThreadStats* const st = get_s5_stats();
+            const auto result = cache->lookup(scan, ids, values, size, targets, output, count, definitions);
+            if (result == Cache::Result::Reused || result == Cache::Result::Adjusted) {
+                ++st->modifier_reuse_hits;
+                if (result == Cache::Result::Adjusted) ++st->modifier_reuse_adjusted;
+                if (g_s5.verify_enabled) {
+                    int64_t reference[Cache::max_targets];
+                    scan.lookup_multi(ids, values, size, targets, reference, count, definitions);
+                    ++st->modifier_reuse_checks;
+                    ++st->verify_checks;
+                    const auto bytes = count * sizeof(*output);
+                    if (std::memcmp(output, reference, bytes) != 0) {
+                        std::memcpy(output, reference, bytes);
+                        ++st->modifier_reuse_mismatches;
+                        ++st->verify_mismatches;
+                        g_s5.modifier_reuse_disabled.store(true, std::memory_order_relaxed);
+                        s5_logf("OPT_S5_DAILY VERIFY MISMATCH [Ship Modifier lookup]: rows=%d targets=%u", size, count);
+                    }
+                }
+            } else if (result == Cache::Result::Built) {
+                ++st->modifier_reuse_builds;
+            } else if (result == Cache::Result::Throttled) {
+                ++st->modifier_reuse_throttled;
+            }
+            return;
+        }
+    }
+    scan.lookup_multi(ids, values, size, targets, output, count, definitions);
 }
 
 // S5B1: Fused 3-in-1 CShip::CalcRegenAll (0x00dd8ee0)
@@ -1248,7 +1199,7 @@ void __fastcall detour_ship_calc_regen_all(void* ship) {
         const int32_t* ids  = *reinterpret_cast<const int32_t* const*>(mod + 0x10u);
         const int64_t* mval = *reinterpret_cast<const int64_t* const*>(mod + 0x38u);
         const uint8_t* defs = read_gptr(s5_daily_rva::kModDefsTablePtr);
-        get_s5_mod_lut().lookup_multi(ids, mval, mod_cnt, targets, v, 28u, defs);
+        lookup_ship_modifiers(ids, mval, mod_cnt, targets, v, 28u, defs);
     }
 
     const int64_t min_clamp = *reinterpret_cast<const int64_t*>(g_s5.exe_base + s5_daily_rva::kShipRegenClampMinGlobal);
@@ -1419,7 +1370,7 @@ int64_t* __fastcall detour_ship_calc_power(int64_t* out, void* ship) {
     //   [25..31]: Extra mods (0x1f9, 0x1fa, tier, 0x20d, 0x20e, 0x20f, 0x20b) + [32->separate? wait 32 max!]
     //   Wait: count carefully: 4+3+4+4 + 10 + 8 = 33 -> only 33 when BOTH fleet_in_home && has_extra!
     //   Use a 2nd tiny pass ONLY if both are true (rare), OR handle 0x20c via a 1-slot check:
-    //   Actually expand S5TlsModLut to support up to 40 targets using uint64_t bitmasks! Even cleaner:
+    //   Actually expand s5::ModifierLookup to support up to 40 targets using uint64_t bitmasks! Even cleaner:
     //   only 32 slots needed if we check `has_extra` and `fleet_in_home`: notice 0x20c is target #32 (0..32 = 33).
     //   Let's keep all 33 in one pass by scanning the 1 extra ID (0x20c) only when has_extra is true (has_extra is
     //   for orbital rings / starbases / megastructures only!). Even simpler: fold into 2 groups or allow 33 targets!
@@ -1456,7 +1407,7 @@ int64_t* __fastcall detour_ship_calc_power(int64_t* out, void* ship) {
         const int32_t* ids  = *reinterpret_cast<const int32_t* const*>(mod + 0x10u);
         const int64_t* mval = *reinterpret_cast<const int64_t* const*>(mod + 0x38u);
         const uint8_t* defs = read_gptr(s5_daily_rva::kModDefsTablePtr);
-        get_s5_mod_lut().lookup_multi(ids, mval, mod_cnt, targets, v, 32u, defs);
+        lookup_ship_modifiers(ids, mval, mod_cnt, targets, v, 32u, defs);
         if (has_extra) {
             const int32_t idx20c = s5_mod_find_id_avx2(ids, mod_cnt, 0x20c, g_s5.has_avx2);
             if (idx20c >= 0) {
@@ -3875,6 +3826,12 @@ S5DailyStatsSnapshot get_opt_s5_daily_stats() {
         s.calc_power_fallback       += t.calc_power_fallback;
         s.hsa_carry_hits            += t.hsa_carry_hits;
         s.hsa_carry_misses          += t.hsa_carry_misses;
+        s.modifier_reuse_adjusted    += t.modifier_reuse_adjusted;
+        s.modifier_reuse_hits         += t.modifier_reuse_hits;
+        s.modifier_reuse_throttled    += t.modifier_reuse_throttled;
+        s.modifier_reuse_builds       += t.modifier_reuse_builds;
+        s.modifier_reuse_checks       += t.modifier_reuse_checks;
+        s.modifier_reuse_mismatches   += t.modifier_reuse_mismatches;
 
         s.fleet_par_lpt_batches     += t.fleet_par_lpt_batches;
         s.fleet_par_fleets_run      += t.fleet_par_fleets_run;
@@ -3928,6 +3885,8 @@ OptModuleResult init_opt_s5_daily(const MtContext& ctx) {
     g_s5.enable_serial        = mts_env_bool(L"MTS_OPT_S5_DAILY_SERIAL",    true);
     g_s5.enable_fleet_midtick = g_s5.enable_serial && mts_env_bool(L"MTS_OPT_S5_FLEET_MIDTICK", true);
     g_s5.enable_shipstats     = mts_env_bool(L"MTS_OPT_S5_DAILY_SHIPSTATS", true);
+    g_s5.enable_modifier_reuse = mts_env_bool(L"MTS_OPT_S5_MODIFIER_REUSE", false);
+    g_s5.modifier_reuse_disabled.store(false, std::memory_order_relaxed);
     g_s5.enable_fleetpar  = mts_env_bool(L"MTS_OPT_S5_DAILY_FLEETPAR",  true);
     g_s5.enable_modifier  = mts_env_bool(L"MTS_OPT_S5_DAILY_MODIFIER",  true);
     g_s5.enable_sensor    = mts_env_bool(L"MTS_OPT_S5_DAILY_SENSOR",    true);
@@ -4187,6 +4146,12 @@ void append_opt_s5_daily_json(char* buf, size_t buf_cap, size_t* pos) {
         "      \"calc_power_fallback\": %llu,\n"
         "      \"hsa_carry_hits\": %llu,\n"
         "      \"hsa_carry_misses\": %llu,\n"
+        "      \"modifier_reuse_adjusted\": %llu,\n"
+        "      \"modifier_reuse_hits\": %llu,\n"
+        "      \"modifier_reuse_throttled\": %llu,\n"
+        "      \"modifier_reuse_builds\": %llu,\n"
+        "      \"modifier_reuse_checks\": %llu,\n"
+        "      \"modifier_reuse_mismatches\": %llu,\n"
         "      \"fleet_par_lpt_batches\": %llu,\n"
         "      \"fleet_par_fleets_run\": %llu,\n"
         "      \"ship_recalc_dedup_skips\": %llu,\n"
@@ -4232,6 +4197,12 @@ void append_opt_s5_daily_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(s.calc_power_fallback),
         static_cast<unsigned long long>(s.hsa_carry_hits),
         static_cast<unsigned long long>(s.hsa_carry_misses),
+        static_cast<unsigned long long>(s.modifier_reuse_adjusted),
+        static_cast<unsigned long long>(s.modifier_reuse_hits),
+        static_cast<unsigned long long>(s.modifier_reuse_throttled),
+        static_cast<unsigned long long>(s.modifier_reuse_builds),
+        static_cast<unsigned long long>(s.modifier_reuse_checks),
+        static_cast<unsigned long long>(s.modifier_reuse_mismatches),
         static_cast<unsigned long long>(s.fleet_par_lpt_batches),
         static_cast<unsigned long long>(s.fleet_par_fleets_run),
         static_cast<unsigned long long>(s.ship_recalc_dedup_skips),

@@ -222,6 +222,7 @@ MTS_MT_LOG         = stellaris_mt.log
 # MTS_OPT_TRIGGER_UAF_GUARD  = 1   # .rdata CCompositeTrigger::CheckSynchronized UAF-child sanitizer
 # MTS_OPT_S5_DAILY_SERIAL    = 1
 # MTS_OPT_S5_DAILY_SHIPSTATS = 1
+# MTS_OPT_S5_MODIFIER_REUSE   = 0   # Experimental reuse of ship modifier row positions
 # MTS_OPT_S5_DAILY_FLEET     = 1
 # MTS_OPT_S5_DAILY_FLEETPAR  = 1
 # MTS_OPT_S5_DAILY_MODIFIER  = 1

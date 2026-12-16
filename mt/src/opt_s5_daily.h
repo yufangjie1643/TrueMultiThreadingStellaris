@@ -300,6 +300,12 @@ struct S5DailyStatsSnapshot {
     uint64_t calc_power_fallback       = 0;
     uint64_t hsa_carry_hits            = 0;
     uint64_t hsa_carry_misses          = 0;
+    uint64_t modifier_reuse_adjusted    = 0;
+    uint64_t modifier_reuse_hits         = 0;
+    uint64_t modifier_reuse_throttled    = 0;
+    uint64_t modifier_reuse_builds       = 0;
+    uint64_t modifier_reuse_checks       = 0;
+    uint64_t modifier_reuse_mismatches   = 0;
 
     // S5C: Fleet Parallel LPT + RecalcStats Dedup
     uint64_t fleet_par_lpt_batches     = 0;

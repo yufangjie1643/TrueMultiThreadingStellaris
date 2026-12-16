@@ -1,5 +1,6 @@
 #include "hook.h"
 #include "opt_s5_daily.h"
+#include "s5_modifier_checks.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -200,7 +201,9 @@ void test_pacing_fixes() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-modifier") == 0) return modifier_checks::benchmark();
+    modifier_checks::run(check);
     test_verify_table();
     test_fixed_mul_and_q7();
     test_mod_find_id_avx2();
